@@ -1,6 +1,12 @@
 # ChargerLib
 
+Owned and maintained by **FRC Team 7174 (Charger Robotics)**.
+
 ChargerLib is a C++23 library for FRC SystemCore and Desktop Sim. Choose your motor and sensors at the robot boundary; the same mechanism class runs on either backend.
+
+## Architecture and scope
+
+Public headers live under `include/chargerlib/`. The four directories below separate robot logic from hardware choices. `core`, `mechanisms` and **all** of `src/` depend on no vendor SDK. Mechanisms borrow core interfaces; only the robot composition code should select concrete adapters.
 
 | Layer | Responsibility |
 | --- | --- |
@@ -11,7 +17,39 @@ ChargerLib is a C++23 library for FRC SystemCore and Desktop Sim. Choose your mo
 
 Verified with WPILib/GradleRIO **2027.0.0-alpha-8**, CTRE Phoenix 6 **26.70.0-alpha-2**, and REVLib **2027.0.0-alpha-9** in Desktop Debug and Release tests and SystemCore Debug and Release cross-builds. This does not cover physical hardware tests. The robot project supplies its own vendordeps and builds the library's `src` with `include` on the header path. Linking only the core and mechanisms does not require CTRE or REV.
 
+Like an IO-based AdvantageKit project, you can separate snapshots from control, substitute simulations and inspect structured data in AdvantageScope. ChargerLib writes NT4 and `.wpilog` data; it intentionally does **not** provide deterministic `.wpilog` replay, replace the scheduler or reconstruct loop timing. A log plot is not a rerun of the controller.
+
+## Install in a robot project
+
+From the root of **2027-TEMPLATE**, run `git submodule update --init --recursive` and then `.\gradlew.bat build`. No root `build.gradle` edits are needed: the robot component already compiles `ChargerLib/src` and exports `ChargerLib/include`; the test suite also sees those headers. Do not add the same submodule twice.
+
+For a new host without the submodule, run these commands at its root:
+
+```powershell
+git submodule add https://github.com/team7174/ChargerLib.git ChargerLib
+git submodule update --init --recursive
+```
+
+Record `.gitmodules` and the `ChargerLib` gitlink together. A fresh clone needs `--recurse-submodules`. To keep the host Gradle file unchanged, start with the template's source layout and build configuration or use an existing build that already discovers those two directories. Git alone does not add compiler paths. In a stock project that only scans its own source roots, arrange equivalent source and include paths before building. There is no standalone wrapper here.
+
+Install only the dependencies your **whole robot and tests** use. The mixed example below needs both SDKs even on desktop: a runtime branch cannot remove includes. Build metadata is optional; see [diagnostics](#build-tuning-and-device-health).
+
+## Core IO and desktop simulation
+
+`MotorIO::UpdateInputs` fills a `MotorInputs` snapshot. Read `connected` before using it. `SetPosition` and `SetVelocity` take output turns and turns per second; `SetVoltage` requests volts and `Disable` stops output. Keep the ratio in `MotorConfig`, not in each command. Choose physical gains, inertia and current limits for your system; the examples demonstrate wiring, not tuned gains.
+
+| Core header | Real or abstract input | Desktop control |
+| --- | --- | --- |
+| `DigitalSensorIO.hpp` | `DigitalSensorIODIO` (channel, inversion) | `DigitalSensorIOSim::SetTriggered` |
+| `DistanceSensorIO.hpp` | `DistanceSensorIO` | `DistanceSensorIOSim::SetDistance` and `SetDetectionThreshold` |
+| `AbsoluteEncoderIO.hpp` | `DutyCycleEncoderIO` (channel, offset, inversion) | `AbsoluteEncoderIOSim::SetPosition` and `SetVelocity` |
+| `GyroIO.hpp` | `GyroIO::ResetYaw` and `UpdateInputs` | `GyroIOSim.hpp`: set rate, then `Step(dt)` |
+
+Use `SetConnected(false)` on a simulation to exercise disconnect handling. For a custom plant, retain the `BatterySimManager::Registration` returned by `Register` for the load's lifetime. Its callback must read **live supply current**, not a captured initial value. Destroy the registration before the callback's dependencies. Never write simulated battery voltage independently.
+
 ## Hardware and simulation wiring
+
+Under `chargerlib/vendors/ctre/`, include `TalonFXMotorIO.hpp`, `CANcoderIO.hpp`, `CANrangeDistanceIO.hpp` or `PigeonGyroIO.hpp` for the corresponding `chargerlib::ctre` class. `chargerlib/vendors/rev/SparkMotorIO.hpp` provides both `chargerlib::rev::SparkMaxMotorIO` and `chargerlib::rev::SparkFlexMotorIO`. These adapters are header-only; do not add their implementation to `src/`.
 
 This example uses a Talon FX pivot and a SPARK Flex roller. On Desktop, the same `MotorConfig` goes to a `MotorIOSim` with the matching motor model. Pass `true` to `Intake` for a Falcon 500 instead of a Kraken X60. Select the CAN bus and port that match your wiring.
 
@@ -116,7 +154,56 @@ TalonFX enforces supply and stator limits. SPARK Smart Current Limit is motor-si
 
 For an elevator, use `ProfiledLinearMechanism` with, for example, `LinearConfig{"/Subsystems/Elevator", 0_m, 1_m, 0.05_m, {0.8_mps, 2_mps_sq}, 0.01_m}`. Here 0.05 m is the travel per **output** turn, so a 0.5 m goal commands a final reference of 10 output turns. Use a `LinearProfileConstraints` override for slower approaches. The adapter applies the gear ratio, not the mechanism.
 
+## Profiles, limits and visualization
+
+`Deploy` uses the configured constraints; `Agitate` overrides both speed and acceleration for that goal. `Stow` returns to the defaults. Both profiles clamp goals to their configured range. Check `AtGoal(tolerance)` rather than assuming that sending a goal means it was reached. Use `Stop()` on interruption. The roller accepts voltage or velocity; `HasGamePiece()` is feedback, not an automatic stop command.
+
+With an encoder, measure its reported position at mechanical zero **after** sensor inversion and sensor offsets. Set `PivotConfig::absoluteZeroOffset` to that reading (the pivot subtracts it modulo one turn). Do not subtract it again in the adapter. Run `Periodic` to establish a unique in-range frame, then issue a new command only when calibrated and enabled. Test the startup and cross-check cases in [safety](#advantagescope-visualization-and-safety).
+
+```cpp
+#include "chargerlib/core/AbsoluteEncoderIO.hpp"
+#include "chargerlib/core/MotorIO.hpp"
+#include "chargerlib/mechanisms/ProfiledLinearMechanism.hpp"
+#include "chargerlib/mechanisms/ProfiledPivotMechanism.hpp"
+#include "wpi/smartdashboard/Mechanism2d.hpp"
+#include "wpi/smartdashboard/MechanismLigament2d.hpp"
+#include "wpi/telemetry/Telemetry.hpp"
+
+namespace lift_example {
+using namespace chargerlib;
+using namespace wpi::units::literals;
+struct Lift {
+    wpi::Mechanism2d canvas{2, 2};
+    ProfiledPivotMechanism pivot;
+    ProfiledLinearMechanism elevator;
+
+    Lift(MotorIO& arm, AbsoluteEncoderIO& encoder, MotorIO& lift)
+        : pivot{arm, PivotConfig{"/Lift/Arm", 0_tr, 0.3_tr, {1_tps, 3_tr_per_s_sq},
+                                 0.01_tr, 0.12_tr}, &encoder,
+                canvas.GetRoot("Pivot", 0.5, 0.5)->Append<wpi::MechanismLigament2d>("Arm", 0.35, 0_deg)},
+          elevator{lift, LinearConfig{"/Lift/Carriage", 0_m, 1_m, 0.05_m,
+                                       {0.8_mps, 2_mps_sq}, 0.01_m},
+                   canvas.GetRoot("Base", 1.5, 0.1)->Append<wpi::MechanismLigament2d>("Lift", 0.1, 90_deg)} {}
+
+    void Approach() {
+        if (!pivot.IsCalibrated()) return;
+        pivot.SetGoal(0.2_tr);
+        elevator.SetGoal(0.5_m, LinearProfileConstraints{0.2_mps, 1_mps_sq});
+    }
+    void Periodic(wpi::units::second_t dt) {
+        pivot.Periodic(dt);
+        elevator.Periodic(dt);
+        wpi::telemetry::Log("IntakeMechanism", canvas);
+    }
+};
+}  // namespace lift_example
+```
+
+The sample offset is illustrative. The startup check guards the pivot, not the elevator: establish the linear zero separately and implement any required collision interlocks in the robot.
+
 ## Vision wiring
+
+`LimelightVisionIO` reads `botpose_wpiblue` (MT1) and `botpose_orb_wpiblue` (MT2). Keep the estimator in the same field frame. Capture time in seconds is the local NT sample timestamp in **nanoseconds** times `1e-9`, minus header element 6 in milliseconds times `1e-3`. Do not subtract latency twice. Before the first valid heartbeat, fresh pose or targeting samples can establish connectivity. Once a heartbeat has been seen, it must keep advancing. Disabled heading seeding uses MT1; enabled tracking prefers MT2.
 
 Use one filter per camera and the local NT clock for capture timestamps. The following uses example field bounds; substitute the actual field dimensions and send accepted measurements to your pose estimator with the returned timestamp and uncertainties.
 
@@ -172,13 +259,52 @@ Use `result.measurement` only when populated. Do not supply cached orientation f
 
 ## Build, tuning and device health
 
+Use one logger per stable absolute path (no trailing or doubled slash). `StructLogger<T>::Log` appends a record and publishes the same snapshot on NT. Construct after robot initialization. The following example owns its simulated gyro; in a subsystem, read the chosen `GyroIO` instead. The template already starts a manager, so reuse it rather than starting another.
+
+```cpp
+#include <optional>
+#include "chargerlib/core/BuildInfo.hpp"
+#include "chargerlib/core/ConnectionAlertMonitor.hpp"
+#include "chargerlib/core/GyroIOSim.hpp"
+#include "chargerlib/core/StructLogger.hpp"
+#include "chargerlib/core/TelemetryManager.hpp"
+#include "chargerlib/core/TunableNumber.hpp"
+
+namespace health_example {
+using namespace chargerlib;
+struct Diagnostics {
+    TelemetryManager telemetry;
+    GyroIOSim gyro;
+    StructLogger<GyroInputs> samples{"/Sensors/Gyro"};
+    ConnectionAlertMonitor warnings;
+    TunableNumber gain;
+
+    explicit Diagnostics(bool tuning) : gain{"Intake/Gain", 0.2, tuning} {
+        telemetry.Start(std::nullopt);
+    }
+    double Periodic(wpi::units::second_t dt) {
+        gyro.Step(dt);
+        GyroInputs inputs{};
+        gyro.UpdateInputs(inputs);
+        samples.Log(inputs);
+        warnings.Update("Gyro", inputs.connected);
+        telemetry.Update();
+        return gain.Get();
+    }
+    void Shutdown() { telemetry.Close(); }
+};
+}  // namespace health_example
+```
+
+`Start(std::nullopt)` skips power distribution, not battery voltage. `Update()` samples `/ChargerLib/Match/TimeSeconds`, `/ChargerLib/Robot/Disabled` and `/ChargerLib/Power/BatteryVolts`. With a working port, `/ChargerLib/Power/ChannelAmps` receives complete, finite, nonnegative samples. `Close()` does not close separate struct loggers; destroy those before their sinks too.
+
 MSVC reports Debug or Release. SystemCore GCC exposes identical preprocessor flags for `-Og -g` and `-O2`, so both report `Optimized` unless you supply a `CHARGERLIB_BUILD_CONFIG` string literal. This avoids mislabeling a debug binary as release.
 
-The template uses `2027_alpha7` as the installer directory containing Alpha 8 Maven artifacts. The default team is 7174; for 8427 use `gradlew.bat build -PteamNumber=8427` and configure the correct team before deploying. Test paths live outside deploy. The template sets `deleteOldFiles = true`, so a static-file deployment removes obsolete files from the target deploy directory, including old test autos.
+The template uses `2027_alpha7` as the installer directory containing Alpha 8 Maven artifacts. The default team is **7174**. Adopting teams can run `.\gradlew.bat build -PteamNumber=<TEAM_NUMBER>` after replacing `<TEAM_NUMBER>` with their own number. Repeat the override when deploying. Test paths live outside deploy. The template sets `deleteOldFiles = true`, so a static-file deployment removes obsolete files from the target deploy directory, including old test autos.
 
 Keep `TelemetryManager` scoped to the robot and destroy it before its sinks. `Close()` releases sampled entries and NT publishers without stopping the shared log. Call it before an earlier sink shutdown. It is safe to repeat or restart after closing.
 
-No Gradle edits, generated files or Git executable are needed. Include `chargerlib/core/BuildInfo.hpp` for `chargerlib::BuildInfo::Current()`. `TelemetryManager::Start` publishes Commit, Ref, Dirty, Timestamp, Configuration and Target once under `/ChargerLib/Build/` on NT and WPILOG. The timestamp is `__DATE__` and `__TIME__` when the telemetry implementation was compiled, not deployment time. Configuration and platform are inferred from compiler macros. Commit, ref and dirty status default to `unknown`; optionally supply string-literal definitions `CHARGERLIB_GIT_SHA`, `CHARGERLIB_GIT_BRANCH`, `CHARGERLIB_GIT_DIRTY` when compiling ChargerLib. TimeSeconds, Disabled, BatteryVolts and optional ChannelAmps also go to both sinks. Automatic NT logging may provide an additional NT-prefixed copy.
+Default metadata needs no Gradle edits, generated files or Git executable. Include `chargerlib/core/BuildInfo.hpp` for `chargerlib::BuildInfo::Current()`. `TelemetryManager::Start` publishes Commit, Ref, Dirty, Timestamp, Configuration and Target once under `/ChargerLib/Build/` on NT and WPILOG. The timestamp is `__DATE__` and `__TIME__` when `src/TelemetryManager.cpp` was compiled, not deployment time. Configuration and platform are inferred from compiler macros. Commit, ref and dirty status default to `unknown`; optionally supply string-literal definitions `CHARGERLIB_GIT_SHA`, `CHARGERLIB_GIT_BRANCH`, `CHARGERLIB_GIT_DIRTY` when compiling that translation unit. Defining them only in robot code will not work. Automatic NT logging may provide an additional NT-prefixed copy.
 
 Include `chargerlib/core/TunableNumber.hpp` and keep a `chargerlib::TunableNumber gain{"Intake/Gain", 0.2, tuningEnabled}` alive after RobotBase initialization. The flag defaults to false: no publisher, just the finite default. When enabled the WPILib tunables backend drives `gain.Get()`; nonfinite values fall back to the default. Read it in the control loop and apply range checks and units. It does not automatically reconfigure hardware gains stored at construction.
 
@@ -193,3 +319,31 @@ Gyro V2 appends a connection byte; old logs retain their original schema. Phoeni
 - Borrowed IO, sensors, log sinks, and ligaments must outlive the mechanism. Commands take effect during `Periodic`; `Stop()` disables immediately. Keep calling periodic while disabled so commands are discarded and not replayed upon enable.
 - An encoder-equipped pivot needs a unique absolute solution and a fresh command after startup or calibration loss. A relative jump beyond `continuityTolerance` (default 0.025 turns) plus twice the larger adjacent speed times dt invalidates calibration. Connected absolute feedback must resolve uniquely within limits and agree with the relative frame within `absoluteTolerance` (default 0.005 turns) plus one sample of travel. An absolute end stop overrides an interior relative reading even within that allowance. Absolute-only loss retains a continuous relative frame but removes that independent check. Do not use a one-turn sensor alone where multiple startup positions can produce the same reading.
 - Profile velocity limits constrain the **reference**, not physical velocity. A moving reference can take time to decelerate after a slower constraint is selected. Software position limits guard output commands; inertia or external loads can still carry the mechanism past a bound. Use hardware protection where required.
+
+## Maintaining ChargerLib
+
+1. **New sensor:** follow `include/chargerlib/core/DistanceSensorIO.hpp` and `src/DistanceSensorIO.cpp`. Define a typed snapshot with `connected`, a virtual destructor and a const `UpdateInputs` that fills the snapshot. Specify units, sign, freshness and disconnected behavior. Supply a controllable sim. Test initial state, invalid inputs, disconnect and recovery.
+2. **New vendor:** implement that interface entirely under `include/chargerlib/vendors/` in a vendor namespace. Keep SDK includes, device configuration, unit conversion, status checks and neutral-on-error handling there. Use inline definitions. Add the matching vendordep and adapter tests in the host, never in core. Verify a translation unit consuming only core and mechanisms without vendor include paths.
+3. **New mechanism:** put the public header in `include/chargerlib/mechanisms/` and implementation in `src/`. Borrow IO; keep config and state typed. Validate limits and timing, define what clears requests, log inputs and state, and exercise disabled, fault, boundary and recovery cases. Register any additional simulated load exactly once.
+4. **Removal:** first remove robot bindings, callbacks, dependent commands and tests for the retired feature. Unused adapter headers need not be deleted. To retire one upstream, remove its header and only unshared helpers; drop the host dependency only after searching all robot and test includes. For a mechanism remove the header **and** compiled source, then prune unreferenced types and serializers. Keep shared helpers and old log readers. Rebuild all consumers.
+
+### Struct compatibility
+
+Treat `wpi::util::Struct<T>` as a wire format. Keep `GetTypeName`, `GetSchema`, `GetSize`, `Pack` and `Unpack` consistent in field order, widths, units and byte offsets. Register nested schemas where needed. Never serialize native padding. Test known bytes as well as round trips. For incompatible changes (including appending a field), give the changed type a new wire name, e.g. `ChargerLibGyroInputsV2` for the connection byte. Version affected enclosing schemas too. Preserve old schema definitions in historical logs and support their names in downstream readers; a new serializer does not migrate existing `.wpilog` files.
+
+### Upgrade and release checks
+
+Use a clean host checkout with the intended library revision. Align GradleRIO, installed WPILib artifacts, C++ toolchains and the host's Phoenix 6 and REVLib manifests. Compare the resolved headers and release notes, not a previous season's examples. Recheck units, NT timestamp scale, struct layout, signal freshness, current limits and controller slots. Keep SDK changes inside the adapters.
+
+From the **2027-TEMPLATE root** on Windows:
+
+```powershell
+.\gradlew.bat build
+.\gradlew.bat linkWpilibUserProgramLinuxsystemcoreDebugExecutable linkWpilibUserProgramLinuxsystemcoreReleaseExecutable
+```
+
+Inspect both desktop Catch2 runs (Debug and Release), not just the linker output. The Gradle task names contain `GoogleTestExe`, but `src/test/cpp/main.cpp` runs Catch2. Recompile each example as a separate C++23 translation unit with the robot's include paths and warnings as errors. Check Desktop Sim, recorded schemas and device behavior on the bench before publishing a new library revision. Cross-linking is not a hardware test.
+
+## License
+
+ChargerLib is distributed under the [MIT License](LICENSE). WPILib and vendor SDKs retain their own licenses.
