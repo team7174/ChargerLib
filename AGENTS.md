@@ -1,0 +1,70 @@
+# ChargerLib — FRC Team 7174 (Charger Robotics)
+
+Attribute team work only to Team 7174. Paths are relative to this library.
+See `README.md` for wiring examples, device behavior and release checks.
+
+## Architecture and zero-vendor boundary
+
+- Keep reusable C++23 code in `chargerlib`. The host robot owns commands,
+  hardware selection, bindings and dependency manifests.
+- `include/chargerlib/core/`, `include/chargerlib/mechanisms/` and all of
+  `src/` depend only on standard C++ and WPILib. Never include CTRE, REV
+  or other vendor headers, even transitively through an adapter.
+- Keep adapters header-only with inline definitions. Under
+  `include/chargerlib/vendors/ctre/` use `chargerlib::ctre` and qualify SDK
+  symbols with `::ctre::`. Under `include/chargerlib/vendors/rev/` use
+  `chargerlib::rev` and `::rev::`. Only consumers that include an adapter
+  should need its SDK. Keep device configuration and status checks there.
+- Mechanisms borrow core IO. Owners must outlive all users of IO, sensors,
+  visualization ligaments, callbacks and log sinks.
+- Follow `include/chargerlib/core/DistanceSensorIO.hpp` for new sensors:
+  typed snapshot, `connected`, virtual destructor, const `UpdateInputs`
+  and controllable simulation. Define signs, units and freshness limits.
+- Use `wpi::units` for public quantities: `turn_t`, `turns_per_second_t`,
+  `volt_t`, `ampere_t`, `meter_t`. Keep gearing in `MotorConfig` and
+  express motor position and velocity at the output, not the rotor.
+
+## Telemetry and wire compatibility
+
+- Every new IO and mechanism must expose typed snapshots through `StructLogger`
+  and health compatible with `ConnectionAlertMonitor`. Feed the monitor each
+  device's stable name and `connected` state every cycle, including recovery.
+- Log the same snapshot to DataLog and NetworkTables with one logger per
+  stable absolute key. Include motor inputs, goals, setpoints, outputs and
+  mechanism state where applicable. Keep units explicit.
+- Treat every `wpi::util::Struct<T>` as a wire contract. Never change an
+  existing layout, field order, widths, offsets or units in place. Even an
+  appended field requires a new versioned type and wire name (`V2`, `V3`).
+- Version enclosing schemas too. Register nested schemas and preserve old
+  readers so historical `.wpilog` recordings remain decodable for playback.
+  Log playback is not deterministic re-execution of robot code.
+- Keep `GetTypeName`, `GetSchema`, `GetSize`, `Pack` and `Unpack` consistent.
+  Never serialize native padding. Test known bytes as well as round trips.
+
+## Safety and WPILib 2027
+
+- Reject nonfinite (`NaN` or `Inf`) setpoints and voltages. Disable or stop
+  output before reporting an error; never leave the previous request active.
+- Validate limits, elapsed time and feedback. Reject stale or invalid signals.
+  Stop on interruption, keep periodic updates running while disabled and
+  require a fresh command after faults or calibration loss.
+- Check actual Alpha 8 C++ headers, not past seasons. Use `wpi::util::Alert::Level`
+  (`MEDIUM` for warnings). Convert local NT nanoseconds to seconds with `1e-9`;
+  subtract vision latency only once.
+- Select real adapters with `wpi::RobotBase::IsReal()` in host composition.
+  Use the same mechanisms, configuration and units with simulated IO.
+- Register simulated motors with the injected `BatterySimManager` exactly once.
+  `MotorIOSim` self-registers. For other loads, retain `BatterySimManager::Registration`
+  and read live supply amps. Destroy the registration before its dependencies.
+- Step each plant once before the host's single battery update. Never create
+  a private manager or write simulated battery voltage directly.
+
+## Verification gate
+
+- Test normal operation, boundaries, invalid inputs, disconnects, disable and
+  recovery in the host. Check core and mechanisms compile without vendor paths.
+- From the **2027-TEMPLATE host root**, run `.\gradlew.bat build` after each
+  logical component and before finishing. This library has no standalone wrapper.
+- Require zero warnings, passing Desktop Debug and Release Catch2 tests and
+  successful SystemCore Debug and Release cross-compiles and links. Distinguish
+  cached results from fresh runs. Cross-compilation is not a hardware test.
