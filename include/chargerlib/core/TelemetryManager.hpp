@@ -19,6 +19,7 @@ private:
     std::optional<wpi::PowerDistribution> power;
     int channelCount = 0;
     wpi::log::DoubleLogEntry matchTime;
+    wpi::log::DoubleLogEntry batteryVolts;
     wpi::log::BooleanLogEntry disabled;
     wpi::log::DoubleArrayLogEntry channelAmps;
 };

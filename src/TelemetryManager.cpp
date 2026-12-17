@@ -9,6 +9,7 @@
 #include "wpi/driverstation/MatchState.hpp"
 #include "wpi/driverstation/RobotState.hpp"
 #include "wpi/system/DataLogManager.hpp"
+#include "wpi/system/RobotController.hpp"
 
 namespace chargerlib {
 
@@ -20,6 +21,7 @@ void TelemetryManager::Start(std::optional<wpi::CANPort> port) {
     auto& log = wpi::DataLogManager::GetLog();
     wpi::DriverStation::StartDataLog(log, true);
     matchTime = wpi::log::DoubleLogEntry{log, "/ChargerLib/Match/TimeSeconds"};
+    batteryVolts = wpi::log::DoubleLogEntry{log, "/ChargerLib/Power/BatteryVolts"};
     disabled = wpi::log::BooleanLogEntry{log, "/ChargerLib/Robot/Disabled"};
     started = true;
 
@@ -47,6 +49,7 @@ void TelemetryManager::Update() {
     }
     matchTime.Append(wpi::MatchState::GetMatchTime().value());
     disabled.Append(wpi::RobotState::IsDisabled());
+    batteryVolts.Append(wpi::RobotController::GetBatteryVoltage().value());
     if (power) {
         const auto currents = power->GetAllCurrents();
         if (currents.size() == static_cast<std::size_t>(channelCount) &&

@@ -26,6 +26,12 @@ public:
 private:
     enum class Mode { Disabled, Voltage, Position, Velocity };
 
+    void SelectMode(Mode next);
+    wpi::units::volt_t LimitVoltage(wpi::units::volt_t requested, wpi::units::volt_t supply) const;
+    template <typename Error, typename Gains>
+    wpi::units::volt_t ClosedLoop(Error error, const Gains& gains, wpi::units::volt_t feedforward,
+                                 wpi::units::second_t dt, wpi::units::volt_t supply);
+
     wpi::math::DCMotor motor;
     MotorConfig config;
     wpi::sim::DCMotorSim sim;
@@ -34,6 +40,9 @@ private:
     wpi::units::turn_t positionTarget{};
     wpi::units::turns_per_second_t velocityTarget{};
     MotorInputs inputs;
+    double integral = 0.0;  // Error-seconds in the active mode's mechanism units.
+    double previousError = 0.0;
+    bool hasPreviousError = false;
     BatterySimManager::Registration registration;
 };
 

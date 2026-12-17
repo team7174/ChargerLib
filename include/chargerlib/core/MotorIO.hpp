@@ -1,8 +1,14 @@
 #pragma once
 
+#include <cmath>
+#include <stdexcept>
+
 #include "wpi/units/angle.hpp"
+#include "wpi/units/angular_acceleration.hpp"
 #include "wpi/units/angular_velocity.hpp"
 #include "wpi/units/current.hpp"
+#include "wpi/units/temperature.hpp"
+#include "wpi/units/time.hpp"
 #include "wpi/units/voltage.hpp"
 #include "wpi/util/struct/Struct.hpp"
 
@@ -14,15 +20,48 @@ struct MotorInputs {
     wpi::units::turns_per_second_t velocity{};
     wpi::units::volt_t appliedVoltage{};
     wpi::units::ampere_t currentDraw{};
+    wpi::units::celsius_t temperature{};
+    bool connected = false;
+};
+
+struct MotorFeedforwardGains {
+    wpi::units::volt_t kS{};
+    decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_t{}) kV{};
+    decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_squared_t{}) kA{};
+};
+
+struct PositionGains : MotorFeedforwardGains {
+    decltype(wpi::units::volt_t{} / wpi::units::turn_t{}) kP{2.0};
+    decltype(wpi::units::volt_t{} / (wpi::units::turn_t{} * wpi::units::second_t{})) kI{};
+    decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_t{}) kD{};
+};
+
+struct VelocityGains : MotorFeedforwardGains {
+    decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_t{}) kP{0.2};
+    decltype(wpi::units::volt_t{} / wpi::units::turn_t{}) kI{};
+    decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_squared_t{}) kD{};
 };
 
 struct MotorConfig {
-    using PositionGain = decltype(wpi::units::volt_t{} / wpi::units::turn_t{});
-    using VelocityGain = decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_t{});
-
     double gearRatio = 1.0;  // Motor turns per mechanism turn.
-    PositionGain positionKp{2.0};
-    VelocityGain velocityKp{0.2};
+    bool inverted = false;
+    bool brakeMode = true;
+    wpi::units::ampere_t supplyCurrentLimit{40};
+    wpi::units::ampere_t statorCurrentLimit{80};
+    PositionGains position;
+    VelocityGains velocity;
+
+    void Validate() const {
+        const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
+        const auto validGains = [](const auto& g) {
+            const auto valid = [](auto gain) { return std::isfinite(gain.value()) && gain.value() >= 0.0; };
+            return valid(g.kP) && valid(g.kI) && valid(g.kD) && valid(g.kS) && valid(g.kV) && valid(g.kA);
+        };
+        if (!positive(gearRatio) || !positive(supplyCurrentLimit.value()) || !positive(statorCurrentLimit.value()) ||
+            !validGains(position) || !validGains(velocity)) {
+            throw std::invalid_argument{"Invalid motor gearing, current limits or gains"};
+        }
+    }
 };
 
 class MotorIO {
@@ -39,10 +78,11 @@ public:
 
 template <>
 struct wpi::util::Struct<chargerlib::MotorInputs> {
-    static constexpr std::string_view GetTypeName() { return "ChargerLibMotorInputs"; }
-    static constexpr size_t GetSize() { return 32; }
+    static constexpr std::string_view GetTypeName() { return "ChargerLibMotorInputsV2"; }
+    static constexpr size_t GetSize() { return 40 + wpi::util::Struct<bool>::GetSize(); }
     static constexpr std::string_view GetSchema() {
-        return "double positionTurns;double velocityTurnsPerSecond;double appliedVolts;double currentAmps";
+        return "double positionTurns;double velocityTurnsPerSecond;double appliedVolts;double currentAmps;"
+               "double temperatureCelsius;bool connected";
     }
 
     static void Pack(std::span<uint8_t> data, const chargerlib::MotorInputs& value) {
@@ -50,6 +90,8 @@ struct wpi::util::Struct<chargerlib::MotorInputs> {
         wpi::util::PackStruct(data.subspan(8, 8), value.velocity.value());
         wpi::util::PackStruct(data.subspan(16, 8), value.appliedVoltage.value());
         wpi::util::PackStruct(data.subspan(24, 8), value.currentDraw.value());
+        wpi::util::PackStruct(data.subspan(32, 8), value.temperature.value());
+        wpi::util::PackStruct(data.subspan(40, 1), value.connected);
     }
 
     static chargerlib::MotorInputs Unpack(std::span<const uint8_t> data) {
@@ -58,6 +100,8 @@ struct wpi::util::Struct<chargerlib::MotorInputs> {
             wpi::units::turns_per_second_t{wpi::util::UnpackStruct<double>(data.subspan(8, 8))},
             wpi::units::volt_t{wpi::util::UnpackStruct<double>(data.subspan(16, 8))},
             wpi::units::ampere_t{wpi::util::UnpackStruct<double>(data.subspan(24, 8))},
+            wpi::units::celsius_t{wpi::util::UnpackStruct<double>(data.subspan(32, 8))},
+            wpi::util::UnpackStruct<bool>(data.subspan(40, 1)),
         };
     }
 };
