@@ -22,6 +22,13 @@ public:
     TunableNumber(const TunableNumber&) = delete;
     TunableNumber& operator=(const TunableNumber&) = delete;
 
+    bool HasChanged() {
+        if (!live) return false;
+        const double value = Get();
+        if (previous == value) return false;
+        previous = value;
+        return true;
+    }
     bool IsEnabled() const { return live.has_value(); }
     double Get() const {
         const double value = live ? static_cast<double>(*live) : fallback;
@@ -30,6 +37,7 @@ public:
 
 private:
     double fallback;
+    std::optional<double> previous;
     std::optional<wpi::tunables::Tunable<double>> live;
 };
 }  // namespace chargerlib

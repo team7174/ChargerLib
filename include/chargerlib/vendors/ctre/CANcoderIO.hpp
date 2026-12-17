@@ -1,4 +1,5 @@
 #pragma once
+// Native CTRE CANcoder and WCP ThroughBore Encoder Powered by CANcoder (WCP-1655).
 
 #include <cmath>
 #include <stdexcept>

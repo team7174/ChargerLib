@@ -4,6 +4,12 @@
 #include <cmath>
 #include <exception>
 #include <format>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include "wpi/hal/HAL.h"
+#include "wpi/nt/IntegerTopic.hpp"
+#include "wpi/util/Alert.hpp"
 
 #include "wpi/driverstation/DriverStation.hpp"
 #include "wpi/driverstation/MatchState.hpp"
@@ -51,6 +57,132 @@ BuildInfo BuildInfo::Current() {
             __DATE__ " " __TIME__, configuration, target};
 }
 
+namespace {
+template<class Entry, class Publisher>
+struct Metric {
+    Entry entry;
+    Publisher publisher;
+    ~Metric() { entry = {}; }
+    void Write(const auto& value) { entry.Append(value); publisher.Set(value); }
+};
+}
+
+struct TelemetryManager::Diagnostics {
+    using Alert = wpi::util::Alert;
+    using Number = Metric<wpi::log::DoubleLogEntry, wpi::nt::DoublePublisher>;
+    using Count = Metric<wpi::log::IntegerLogEntry, wpi::nt::IntegerPublisher>;
+    wpi::log::DataLog& log;
+    wpi::nt::NetworkTableInstance nt;
+    wpi::CANPort bus;
+    Number Numeric(std::string_view key) {
+        const auto path = std::format("/ChargerLib/System/{}", key);
+        return {{log, path}, nt.GetDoubleTopic(path).Publish()};
+    }
+    Count Counter(std::string_view key) {
+        const auto path = std::format("/ChargerLib/System/{}", key);
+        return {{log, path}, nt.GetIntegerTopic(path).Publish()};
+    }
+    Number loop = Numeric("LoopTimeSeconds"), utilization = Numeric("CAN/Utilization"),
+           cpu = Numeric("CPUPercent"), ram = Numeric("RAMPercent"), temperature = Numeric("TemperatureCelsius"),
+           disk = Numeric("DiskFreePercent");
+    Count overruns = Counter("LoopOverruns"), clients = Counter("NTClientCount"),
+          off = Counter("CAN/BusOff"), full = Counter("CAN/TxFull"),
+          rx = Counter("CAN/RxErrors"), tx = Counter("CAN/TxErrors");
+    Metric<wpi::log::StringLogEntry, wpi::nt::StringPublisher> names{
+        {log, "/ChargerLib/System/NTClients"}, nt.GetStringTopic("/ChargerLib/System/NTClients").Publish()};
+    wpi::log::StringLogEntry console{log, "/ChargerLib/Console"}, messages{log, "messages"};
+    Alert slow{"ChargerLib", "Loop", "Robot loop overrun", Alert::Level::MEDIUM};
+    Alert can{"ChargerLib", "CAN", "Repeated CAN bus-off or TX-full", Alert::Level::MEDIUM};
+    Alert lowDisk{"ChargerLib", "Disk", "Less than 10% disk space available", Alert::Level::MEDIUM};
+    std::optional<int64_t> last, lastHost;
+    int64_t overrunCount = 0;
+    int lastOff = 0, lastFull = 0, streak = 0;
+#ifdef __linux__
+    double previousTotal = 0, previousIdle = 0;
+#endif
+    Diagnostics(wpi::log::DataLog& sink, wpi::nt::NetworkTableInstance instance, wpi::CANPort port)
+        : log{sink}, nt{instance}, bus{port} {}
+    ~Diagnostics() {
+        console = {};
+        messages = {};
+        slow.Set(false); can.Set(false); lowDisk.Set(false);
+    }
+
+    void Host() {
+        double load = -1, memory = -1, degrees = -1;
+#ifdef __linux__
+        std::string key;
+        double user, nice, system, idle, wait, irq, soft, steal;
+        if (std::ifstream{"/proc/stat"} >> key >> user >> nice >> system >> idle >> wait >> irq >> soft >> steal) {
+            const double total = user + nice + system + idle + wait + irq + soft + steal;
+            if (previousTotal > 0 && total > previousTotal)
+                load = std::clamp(100 * (1 - (idle + wait - previousIdle) / (total - previousTotal)), 0., 100.);
+            previousTotal = total;
+            previousIdle = idle + wait;
+        }
+        std::ifstream info{"/proc/meminfo"};
+        double value, totalRam = 0;
+        std::string units;
+        while (info >> key >> value >> units) {
+            if (key == "MemTotal:") totalRam = value;
+            if (key == "MemAvailable:" && totalRam > 0) {
+                memory = std::clamp(100 * (1 - value / totalRam), 0., 100.);
+                break;
+            }
+        }
+        if (std::ifstream{"/sys/class/thermal/thermal_zone0/temp"} >> value) degrees = value / 1000;
+#endif
+        cpu.Write(load); ram.Write(memory); temperature.Write(degrees);
+        std::error_code ec;
+        const auto space = std::filesystem::space(".", ec);
+        const double available = !ec && space.capacity ? 100.0 * static_cast<double>(space.available) /
+            static_cast<double>(space.capacity) : -1;
+        disk.Write(available);
+        lowDisk.Set(available >= 0 && available < 10);
+        const auto connections = nt.GetConnections();
+        clients.Write(static_cast<int64_t>(connections.size()));
+        std::string list;
+        for (const auto& client : connections) {
+            if (!list.empty()) list += ", ";
+            list += client.remote_id + "@" + client.remote_ip;
+        }
+        names.Write(list);
+    }
+    void Update(double threshold) {
+        const auto now = HAL_GetMonotonicTime();
+        const double elapsed = last && now > *last ? static_cast<double>(now - *last) * 1e-9 : 0;
+        last = now;
+        loop.Write(elapsed);
+        slow.Set(elapsed > threshold);
+        if (elapsed > threshold) ++overrunCount;
+        overruns.Write(overrunCount);
+        const auto status = wpi::RobotController::GetCANStatus(bus);
+        utilization.Write(status.percentBusUtilization);
+        off.Write(status.busOffCount); full.Write(status.txFullCount);
+        rx.Write(status.receiveErrorCount); tx.Write(status.transmitErrorCount);
+        streak = status.busOffCount > lastOff || status.txFullCount > lastFull ? std::min(3, streak + 1) : 0;
+        can.Set(streak == 3);
+        lastOff = status.busOffCount; lastFull = status.txFullCount;
+        if (!lastHost || now < *lastHost || now - *lastHost >= 1'000'000'000) {
+            Host();
+            lastHost = now;
+        }
+    }
+};
+
+TelemetryManager::TelemetryManager() = default;
+TelemetryManager::~TelemetryManager() { Close(); }
+void TelemetryManager::SetLoopThreshold(wpi::units::second_t value) {
+    if (!std::isfinite(value.value()) || value.value() <= 0) throw std::invalid_argument{"Invalid loop threshold"};
+    loopThreshold = value;
+}
+bool TelemetryManager::LoopAlertActive() const { return diagnostics && diagnostics->slow.Get(); }
+void TelemetryManager::LogConsole(std::string_view message) {
+    if (!diagnostics) return;
+    diagnostics->messages.Append(message);
+    diagnostics->console.Append(message);
+}
+
 void TelemetryManager::Start(std::optional<wpi::CANPort> port) {
     if (started) {
         return;
@@ -85,6 +217,7 @@ void TelemetryManager::Start(std::optional<wpi::CANPort> port, wpi::log::DataLog
         metadata[i] = instance.GetStringTopic(path).Publish();
         metadata[i].Set(values[i]);
     }
+    diagnostics = std::make_unique<Diagnostics>(log, instance, port.value_or(wpi::CANPort::CAN_S0));
     started = true;
 
     if (!port) {
@@ -108,6 +241,7 @@ void TelemetryManager::Start(std::optional<wpi::CANPort> port, wpi::log::DataLog
 }
 
 void TelemetryManager::Close() {
+    diagnostics.reset();
     started = false;
     // Alpha 8 DataLogEntry move assignment finishes the previous registration
     // and clears its log pointer. Calling Finish() as well would double-release it.
@@ -128,6 +262,7 @@ void TelemetryManager::Update() {
     if (!started) {
         return;
     }
+    diagnostics->Update(loopThreshold.value());
     const auto time = wpi::MatchState::GetMatchTime().value();
     const bool isDisabled = wpi::RobotState::IsDisabled();
     const auto volts = wpi::RobotController::GetBatteryVoltage().value();

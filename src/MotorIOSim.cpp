@@ -35,40 +35,48 @@ double Sign(double value) {
 
 MotorIOSim::MotorIOSim(wpi::math::DCMotor motor, wpi::units::kilogram_square_meter_t inertia,
                        MotorConfig config, BatterySimManager& battery)
-    : motor{motor}, config{config}, sim{MakePlant(motor, inertia, config), motor},
-      inputs{.temperature = wpi::units::celsius_t{25}, .connected = true},
-      registration{battery.Register([this] { return inputs.currentDraw; })} {}
+    : SimMotorController{motor, config, battery}, direction{config.inverted ? -1.0 : 1.0},
+      sim{MakePlant(motor, inertia, config), motor} {}
 
-void MotorIOSim::UpdateInputs(MotorInputs& out) const {
+void SimMotorController::UpdateGains(const PositionGains& p, const VelocityGains& v) {
+    try {
+        if (config.ReplaceGains(p, v)) { integral = 0; hasPreviousError = false; }
+    } catch (...) { Disable(); throw; }
+}
+
+SimMotorController::SimMotorController(wpi::math::DCMotor model, MotorConfig settings, BatterySimManager& battery)
+    : inputs{.temperature = wpi::units::celsius_t{25}, .connected = true}, motor{model}, config{settings},
+      registration{battery.Register([this] { return inputs.currentDraw; })} { config.Validate(); }
+
+void SimMotorController::UpdateInputs(MotorInputs& out) const {
     out = inputs;
 }
 
-void MotorIOSim::SetVoltage(wpi::units::volt_t voltage) {
+void SimMotorController::SetVoltage(wpi::units::volt_t voltage) {
     RequireFinite(*this, voltage.value());
     voltageTarget = voltage;
     SelectMode(Mode::Voltage);
 }
 
-void MotorIOSim::SetPosition(wpi::units::turn_t target) {
+void SimMotorController::SetPosition(wpi::units::turn_t target) {
     RequireFinite(*this, target.value());
     positionTarget = target;
     SelectMode(Mode::Position);
 }
 
-void MotorIOSim::SetVelocity(wpi::units::turns_per_second_t target) {
+void SimMotorController::SetVelocity(wpi::units::turns_per_second_t target) {
     RequireFinite(*this, target.value());
     velocityTarget = target;
     SelectMode(Mode::Velocity);
 }
 
-void MotorIOSim::Disable() {
+void SimMotorController::Disable() {
     SelectMode(Mode::Disabled);
-    sim.SetInputVoltage({});
     inputs.appliedVoltage = {};
     inputs.currentDraw = {};
 }
 
-void MotorIOSim::SelectMode(Mode next) {
+void SimMotorController::SelectMode(Mode next) {
     if (next != mode) {
         mode = next;
         integral = 0.0;
@@ -77,13 +85,13 @@ void MotorIOSim::SelectMode(Mode next) {
     }
 }
 
-wpi::units::volt_t MotorIOSim::LimitVoltage(wpi::units::volt_t requested, wpi::units::volt_t supply) const {
+wpi::units::volt_t SimMotorController::LimitVoltage(wpi::units::volt_t requested, wpi::units::volt_t supply) const {
     using wpi::units::volt_t;
     if (supply.value() <= 0.0 || !std::isfinite(requested.value())) {
         return {};
     }
     const double rail = supply.value();
-    const double emf = motor.Voltage({}, sim.GetAngularVelocity() * config.gearRatio).value();
+    const double emf = motor.Voltage({}, inputs.velocity * (config.inverted ? -config.gearRatio : config.gearRatio)).value();
     const double resistance = motor.R.value();
     const double statorDrop = config.statorCurrentLimit.value() * resistance;
     const double low = std::max(-rail, emf - statorDrop);
@@ -100,7 +108,7 @@ wpi::units::volt_t MotorIOSim::LimitVoltage(wpi::units::volt_t requested, wpi::u
 }
 
 template <typename Error, typename Gains>
-wpi::units::volt_t MotorIOSim::ClosedLoop(Error error, const Gains& gains, wpi::units::volt_t feedforward,
+wpi::units::volt_t SimMotorController::ClosedLoop(Error error, const Gains& gains, wpi::units::volt_t feedforward,
                                         wpi::units::second_t dt, wpi::units::volt_t supply) {
     using wpi::units::volt_t;
     const double e = error.value();
@@ -118,7 +126,7 @@ wpi::units::volt_t MotorIOSim::ClosedLoop(Error error, const Gains& gains, wpi::
     return volt_t{base + gains.kI.value() * integral};
 }
 
-void MotorIOSim::Step(wpi::units::second_t dt) {
+void SimMotorController::Step(wpi::units::second_t dt) {
     if (!std::isfinite(dt.value()) || dt.value() <= 0.0) {
         Disable();
         throw std::invalid_argument{"Motor simulation timestep must be positive and finite"};
@@ -146,9 +154,16 @@ void MotorIOSim::Step(wpi::units::second_t dt) {
             break;
     }
     const auto applied = mode == Mode::Disabled ? wpi::units::volt_t{} : LimitVoltage(direction * requested, available);
-    const auto stator = motor.Current(sim.GetAngularVelocity() * config.gearRatio, applied);
+    const auto stator = motor.Current(inputs.velocity * (config.inverted ? -config.gearRatio : config.gearRatio), applied);
+    Advance(applied, dt, mode == Mode::Disabled && !config.brakeMode);
+    inputs.appliedVoltage = applied;
+    inputs.currentDraw = mode == Mode::Disabled || available.value() <= 0.0 ? wpi::units::ampere_t{} :
+        std::max(wpi::units::ampere_t{}, wpi::units::ampere_t{applied * stator / available});
+}
+
+void MotorIOSim::Advance(wpi::units::volt_t applied, wpi::units::second_t dt, bool coast) {
     sim.SetInputVoltage(applied);
-    if (mode == Mode::Disabled && !config.brakeMode) {
+    if (coast) {
         const auto velocity = sim.GetAngularVelocity();
         sim.SetState(sim.GetAngularPosition() + velocity * dt, velocity);
     } else {
@@ -156,9 +171,5 @@ void MotorIOSim::Step(wpi::units::second_t dt) {
     }
     inputs.position = direction * sim.GetAngularPosition();
     inputs.velocity = direction * sim.GetAngularVelocity();
-    inputs.appliedVoltage = sim.GetInputVoltage();
-    inputs.currentDraw = mode == Mode::Disabled || available.value() <= 0.0 ? wpi::units::ampere_t{} :
-        std::max(wpi::units::ampere_t{}, wpi::units::ampere_t{applied * stator / available});
 }
-
 }  // namespace chargerlib

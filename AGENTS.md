@@ -58,6 +58,15 @@ See `README.md` for wiring examples, device behavior and release checks.
   and read live supply amps. Destroy the registration before its dependencies.
 - Step each plant once before the host's single battery update. Never create
   a private manager or write simulated battery voltage directly.
+- Arm and elevator sims share `SimMotorController`, including current limits,
+  gain validation and one battery registration. Use output turns for both.
+- Followers are one motor group. Validate unique CAN IDs, aggregate supply
+  amps and fail health on any stale member. Require explicit FXS commutation.
+- Gate tuning with `HasChanged()` and never persist live gain changes to flash.
+- Use field-relative velocities for driver assist. Reset history on disable.
+  Camera sim receives capture pose and delivery time; never reapply latency.
+- Close every diagnostics entry, including on restart. Replay by exact topic,
+  type and size using reader nanoseconds. Never infer a native C++ layout.
 
 ## Verification gate
 

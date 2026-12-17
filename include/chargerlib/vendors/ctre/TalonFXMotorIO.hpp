@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cmath>
+#include <memory>
+#include "ctre/phoenix6/controls/Follower.hpp"
 #include <chrono>
 #include <format>
 #include <stdexcept>
@@ -38,24 +40,30 @@ private:
 };
 }  // namespace detail
 
-class TalonFXMotorIO final : public MotorIO {
-    using TalonConfig = ::ctre::phoenix6::configs::TalonFXConfiguration;
-
+template<class Hardware, class TalonConfig>
+class BasicTalonMotorIO final : public MotorIO {
+    using Arrangement = ::ctre::phoenix6::signals::MotorArrangementValue;
 public:
-    TalonFXMotorIO(int deviceId, ::ctre::phoenix6::CANBus bus, MotorConfig config)
-        : TalonFXMotorIO{BuildConfiguration(config), deviceId, bus} {}
+    BasicTalonMotorIO(int deviceId, ::ctre::phoenix6::CANBus bus, MotorConfig config,
+                      std::vector<MotorFollower> group = {}, Arrangement arrangement = Arrangement::Disabled)
+        : BasicTalonMotorIO{BuildConfiguration(config, arrangement), deviceId, bus,
+                            config, group} {}
 
-    TalonFXMotorIO(const TalonFXMotorIO&) = delete;
-    TalonFXMotorIO& operator=(const TalonFXMotorIO&) = delete;
-
-    static TalonConfig BuildConfiguration(const MotorConfig& config) {
+    static TalonConfig BuildConfiguration(const MotorConfig& config, Arrangement arrangement = Arrangement::Disabled) {
         using namespace ::ctre::phoenix6::signals;
         config.Validate();
         if (config.supplyCurrentLimit.value() > 800.0 || config.statorCurrentLimit.value() > 800.0) {
             throw std::invalid_argument{"TalonFX current limits must be at most 800 A"};
         }
         TalonConfig result;
-        result.Feedback.SensorToMechanismRatio = config.gearRatio;
+        if constexpr (requires { result.ExternalFeedback; }) {
+            if (arrangement == Arrangement::Disabled || arrangement == Arrangement{})
+                throw std::invalid_argument{"Specify FXS motor type"};
+            result.Commutation.MotorArrangement = arrangement;
+            result.ExternalFeedback.SensorToMechanismRatio = config.gearRatio;
+        } else {
+            result.Feedback.SensorToMechanismRatio = config.gearRatio;
+        }
         result.MotorOutput.Inverted = config.inverted ? InvertedValue::Clockwise_Positive :
                                                        InvertedValue::CounterClockwise_Positive;
         result.MotorOutput.NeutralMode = config.brakeMode ? NeutralModeValue::Brake : NeutralModeValue::Coast;
@@ -92,6 +100,22 @@ public:
             inputs.connected = false;
         }
         out = inputs;
+        for (auto& device : followers) {
+            auto& amps = device->GetSupplyCurrent(false);
+            if (!amps.Refresh().GetStatus().IsOK() || !detail::Fresh(amps) || !detail::FiniteSignals(amps))
+                out.connected = false;
+            else out.currentDraw += amps.GetValue();
+        }
+    }
+
+    void UpdateGains(const PositionGains& p, const VelocityGains& v) override {
+        try {
+            if (!settings.ReplaceGains(p, v) || !configured) return;
+            const auto slots = BuildConfiguration(settings, motorType);
+            auto& cfg = motor.GetConfigurator();
+            configured = cfg.Apply(slots.Slot0).IsOK() && cfg.Apply(slots.Slot1).IsOK();
+            if (!configured) throw std::runtime_error{"Talon gain update failed"};
+        } catch (...) { Disable(); throw; }
     }
 
     void SetVoltage(wpi::units::volt_t voltageTarget) override {
@@ -119,9 +143,19 @@ public:
     bool HasControlFailure() const { return health.Failed(); }
 
 private:
-    TalonFXMotorIO(const TalonConfig& config, int deviceId, ::ctre::phoenix6::CANBus bus)
-        : motor{deviceId, bus} {
+    BasicTalonMotorIO(const TalonConfig& config, int deviceId, ::ctre::phoenix6::CANBus bus,
+                      MotorConfig initial, const std::vector<MotorFollower>& group)
+        : settings{initial}, motor{deviceId, bus} {
+        ValidateFollowers(deviceId, group, 62);
+        if constexpr (requires { config.Commutation; }) motorType = config.Commutation.MotorArrangement;
         configured = motor.GetConfigurator().Apply(config, wpi::units::second_t{0.1}).IsOK();
+        using Alignment = ::ctre::phoenix6::signals::MotorAlignmentValue;
+        for (auto f : group) {
+            auto& device = followers.emplace_back(std::make_unique<Hardware>(f.deviceId, bus));
+            configured = configured && device->GetConfigurator().Apply(config).IsOK() &&
+                device->SetControl(::ctre::phoenix6::controls::Follower{deviceId,
+                    f.opposed ? Alignment::Opposed : Alignment::Aligned}).IsOK();
+        }
         if (!configured) {
             motor.Disable();
             wpi::DataLogManager::Log(std::format("ChargerLib: TalonFX {} configuration failed; output disabled", deviceId));
@@ -144,7 +178,10 @@ private:
         }
     }
 
-    ::ctre::phoenix6::hardware::TalonFX motor;
+    MotorConfig settings;
+    Arrangement motorType{};
+    std::vector<std::unique_ptr<Hardware>> followers;
+    Hardware motor;
     decltype(motor.GetPosition(false)) position = motor.GetPosition(false);
     decltype(motor.GetVelocity(false)) velocity = motor.GetVelocity(false);
     decltype(motor.GetMotorVoltage(false)) voltage = motor.GetMotorVoltage(false);
@@ -155,4 +192,6 @@ private:
     mutable detail::ControlHealth health;
 };
 
+using TalonFXMotorIO = BasicTalonMotorIO<::ctre::phoenix6::hardware::TalonFX,
+                                       ::ctre::phoenix6::configs::TalonFXConfiguration>;
 }  // namespace chargerlib::ctre

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <memory>
+#include "wpi/units/time.hpp"
 #include <optional>
 
 #include "chargerlib/core/BuildInfo.hpp"
@@ -17,21 +19,27 @@ namespace chargerlib {
 
 class TelemetryManager {
 public:
-    TelemetryManager() = default;
+    TelemetryManager();
     TelemetryManager(const TelemetryManager&) = delete;
     TelemetryManager& operator=(const TelemetryManager&) = delete;
-    ~TelemetryManager() { Close(); }
+    ~TelemetryManager();
 
-    // No port means match and controller logging only.
+    // No port skips power distribution and uses CAN_S0 for diagnostics.
     void Start(std::optional<wpi::CANPort> port);
     // Injected sinks must outlive this manager. Does not start global DS logging.
     void Start(std::optional<wpi::CANPort> port, wpi::log::DataLog& log,
                wpi::nt::NetworkTableInstance instance, BuildInfo build = BuildInfo::Current());
     void Update();
+    void SetLoopThreshold(wpi::units::second_t threshold);
+    bool LoopAlertActive() const;
+    void LogConsole(std::string_view message);
     // Call before shutting down the sinks. Safe to repeat or follow with Start().
     void Close();
 
 private:
+    struct Diagnostics;
+    std::unique_ptr<Diagnostics> diagnostics;
+    wpi::units::second_t loopThreshold{0.025};
     bool started = false;
     std::optional<wpi::PowerDistribution> power;
     int channelCount = 0;

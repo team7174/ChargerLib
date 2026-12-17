@@ -22,10 +22,10 @@ public:
     virtual void UpdateInputs(AbsoluteEncoderInputs& out) const = 0;
 };
 
-class DutyCycleEncoderIO final : public AbsoluteEncoderIO {
+class DutyCycleAbsoluteEncoderIO final : public AbsoluteEncoderIO {
 public:
     // Subtract raw zero offset before inversion. Velocity aliases at half a turn per sample.
-    explicit DutyCycleEncoderIO(int channel, wpi::units::turn_t offset = {}, bool inverted = false);
+    explicit DutyCycleAbsoluteEncoderIO(int channel, wpi::units::turn_t offset = {}, bool inverted = false);
     void UpdateInputs(AbsoluteEncoderInputs& out) const override;
 
 private:
@@ -35,6 +35,8 @@ private:
     mutable wpi::units::turn_t lastPosition{};
     mutable std::optional<std::int64_t> lastTime;
 };
+
+using DutyCycleEncoderIO = DutyCycleAbsoluteEncoderIO;
 
 class AbsoluteEncoderIOSim final : public AbsoluteEncoderIO {
 public:

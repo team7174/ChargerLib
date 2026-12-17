@@ -7,6 +7,7 @@
 #include <exception>
 #include <format>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -194,8 +195,36 @@ class SparkMotorIO final : public MotorIO {
 
 public:
     // supplyCurrentLimit is validated but not enforced by SPARK hardware.
-    explicit SparkMotorIO(wpi::CANPort port, int deviceId, MotorConfig config)
-        : SparkMotorIO{ValidatedConfig{}, port, deviceId, BuildConfiguration(config)} {}
+    explicit SparkMotorIO(wpi::CANPort port, int deviceId, MotorConfig config,
+                          std::vector<MotorFollower> group = {})
+        : ratio{config.gearRatio}, settingsCache{config} {
+        ValidateFollowers(deviceId, group, 62);
+        const auto settings = BuildConfiguration(config);
+        Initialize(port, deviceId, settings);
+        for (auto f : group) {
+            if (!configured) break;
+            auto& child = followers.emplace_back(new SparkMotorIO(ValidatedConfig{}, port, f.deviceId,
+                                                                  settings, {deviceId, f.opposed}));
+            if (!child->configured) { configured = false; Disable(); }
+        }
+    }
+
+    ::rev::spark::SparkAbsoluteEncoder& GetAbsoluteEncoder() { return motor.value().GetAbsoluteEncoder(); }
+
+    void UpdateGains(const PositionGains& p, const VelocityGains& v) override {
+        try {
+            auto next = settingsCache;
+            if (!next.ReplaceGains(p, v) || !configured) return;
+            Config config;
+            PopulateConfig(config, BuildConfiguration(next));
+            if (motor->Configure(config, ::rev::ResetMode::kNoResetSafeParameters,
+                                 ::rev::PersistMode::kNoPersistParameters) != ::rev::REVLibError::kOk) {
+                configured = false;
+                throw std::runtime_error{"SPARK gain update failed"};
+            }
+            settingsCache = next;
+        } catch (...) { Disable(); throw; }
+    }
 
     SparkMotorIO(const SparkMotorIO&) = delete;
     SparkMotorIO& operator=(const SparkMotorIO&) = delete;
@@ -212,6 +241,12 @@ public:
         const Sample sample{encoder.GetPosition(), encoder.GetVelocity(), motor->GetAppliedOutput(),
                             motor->GetBusVoltage(), motor->GetOutputCurrent(), motor->GetMotorTemperature()};
         out = UpdateSnapshot(cache, freshness, sample, ratio, std::chrono::steady_clock::now());
+        for (const auto& child : followers) {
+            MotorInputs follower;
+            child->UpdateInputs(follower);
+            out.connected &= follower.connected;
+            if (follower.connected) out.currentDraw += follower.currentDraw;
+        }
     }
 
     void SetVoltage(wpi::units::volt_t voltage) override {
@@ -233,14 +268,17 @@ public:
     }
 
 private:
-    SparkMotorIO(ValidatedConfig, wpi::CANPort port, int deviceId, const Settings& settings) : ratio{settings.ratio} {
-        Initialize(port, deviceId, settings);
+    SparkMotorIO(ValidatedConfig, wpi::CANPort port, int deviceId, const Settings& settings,
+                 MotorFollower leader) : ratio{settings.ratio} {
+        Initialize(port, deviceId, settings, leader);
     }
 
-    void Initialize(wpi::CANPort port, int deviceId, const Settings& settings) {
+    void Initialize(wpi::CANPort port, int deviceId, const Settings& settings,
+                    std::optional<MotorFollower> leader = {}) {
         try {
             Config config;
             PopulateConfig(config, settings);
+            if (leader) config.Follow(leader->deviceId, leader->opposed);
             motor.emplace(port, deviceId, ::rev::spark::SparkLowLevel::MotorType::kBrushless);
             auto status = motor->SetCANTimeout(50);
             if (status == ::rev::REVLibError::kOk) {
@@ -284,6 +322,8 @@ private:
     }
 
     const double ratio;
+    MotorConfig settingsCache;
+    std::vector<std::unique_ptr<SparkMotorIO>> followers;
     mutable std::optional<Spark> motor;  // REV's encoder accessor is not const.
     bool configured = false;
     mutable MotorInputs cache;

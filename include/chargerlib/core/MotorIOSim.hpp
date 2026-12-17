@@ -9,13 +9,11 @@
 
 namespace chargerlib {
 
-class MotorIOSim final : public MotorIO {
+class SimMotorController : public MotorIO {
 public:
-    MotorIOSim(wpi::math::DCMotor motor, wpi::units::kilogram_square_meter_t inertia,
-               MotorConfig config, BatterySimManager& battery);
-    MotorIOSim(const MotorIOSim&) = delete;
-    MotorIOSim& operator=(const MotorIOSim&) = delete;
-
+    SimMotorController(const SimMotorController&) = delete;
+    SimMotorController& operator=(const SimMotorController&) = delete;
+    void UpdateGains(const PositionGains&, const VelocityGains&) override;
     void UpdateInputs(MotorInputs& out) const override;
     void SetVoltage(wpi::units::volt_t voltage) override;
     void SetPosition(wpi::units::turn_t target) override;
@@ -23,7 +21,11 @@ public:
     void Disable() override;
     void Step(wpi::units::second_t dt);
 
+protected:
+    SimMotorController(wpi::math::DCMotor motor, MotorConfig config, BatterySimManager& battery);
+    MotorInputs inputs;
 private:
+    virtual void Advance(wpi::units::volt_t voltage, wpi::units::second_t dt, bool coast) = 0;
     enum class Mode { Disabled, Voltage, Position, Velocity };
 
     void SelectMode(Mode next);
@@ -34,16 +36,23 @@ private:
 
     wpi::math::DCMotor motor;
     MotorConfig config;
-    wpi::sim::DCMotorSim sim;
     Mode mode = Mode::Disabled;
     wpi::units::volt_t voltageTarget{};
     wpi::units::turn_t positionTarget{};
     wpi::units::turns_per_second_t velocityTarget{};
-    MotorInputs inputs;
     double integral = 0.0;  // Error-seconds in the active mode's mechanism units.
     double previousError = 0.0;
     bool hasPreviousError = false;
     BatterySimManager::Registration registration;
 };
 
+class MotorIOSim final : public SimMotorController {
+public:
+    MotorIOSim(wpi::math::DCMotor motor, wpi::units::kilogram_square_meter_t inertia,
+               MotorConfig config, BatterySimManager& battery);
+private:
+    void Advance(wpi::units::volt_t voltage, wpi::units::second_t dt, bool coast) override;
+    double direction;
+    wpi::sim::DCMotorSim sim;
+};
 }  // namespace chargerlib

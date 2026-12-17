@@ -22,10 +22,10 @@ double WrapTurns(double value) {
 }
 }  // namespace
 
-DutyCycleEncoderIO::DutyCycleEncoderIO(int channel, turn_t offset, bool inverted)
+DutyCycleAbsoluteEncoderIO::DutyCycleAbsoluteEncoderIO(int channel, turn_t offset, bool inverted)
     : encoder{channel}, offset{RequireFinite(offset.value())}, inverted{inverted} {}
 
-void DutyCycleEncoderIO::UpdateInputs(AbsoluteEncoderInputs& out) const {
+void DutyCycleAbsoluteEncoderIO::UpdateInputs(AbsoluteEncoderInputs& out) const {
     out = {lastPosition, {}, false};
     if (!encoder.IsConnected()) {
         lastTime.reset();

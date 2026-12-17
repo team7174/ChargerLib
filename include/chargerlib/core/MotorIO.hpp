@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cmath>
+#include <vector>
+#include <set>
 #include <stdexcept>
 
 #include "wpi/units/angle.hpp"
@@ -42,6 +44,16 @@ struct VelocityGains : MotorFeedforwardGains {
     decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_squared_t{}) kD{};
 };
 
+struct MotorFollower { int deviceId; bool opposed = false; };
+
+inline void ValidateFollowers(int leader, const std::vector<MotorFollower>& group, int maxId) {
+    std::set<int> ids{leader};
+    for (auto f : group) {
+        if (f.deviceId < 0 || f.deviceId > maxId || !ids.insert(f.deviceId).second)
+            throw std::invalid_argument{"Invalid or duplicate follower CAN ID"};
+    }
+}
+
 struct MotorConfig {
     double gearRatio = 1.0;  // Motor turns per mechanism turn.
     bool inverted = false;
@@ -50,6 +62,21 @@ struct MotorConfig {
     wpi::units::ampere_t statorCurrentLimit{80};
     PositionGains position;
     VelocityGains velocity;
+
+    bool ReplaceGains(const PositionGains& p, const VelocityGains& v) {
+        auto next = *this;
+        next.position = p;
+        next.velocity = v;
+        next.Validate();
+        const auto same = [](const auto& a, const auto& b) {
+            return a.kP.value() == b.kP.value() && a.kI.value() == b.kI.value() &&
+                   a.kD.value() == b.kD.value() && a.kS.value() == b.kS.value() &&
+                   a.kV.value() == b.kV.value() && a.kA.value() == b.kA.value();
+        };
+        if (same(position, p) && same(velocity, v)) return false;
+        *this = next;
+        return true;
+    }
 
     void Validate() const {
         const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
@@ -66,6 +93,7 @@ struct MotorConfig {
 
 class MotorIO {
 public:
+    virtual void UpdateGains(const PositionGains&, const VelocityGains&) {}
     virtual ~MotorIO() = default;
     virtual void UpdateInputs(MotorInputs& out) const = 0;
     virtual void SetVoltage(wpi::units::volt_t voltage) = 0;

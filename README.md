@@ -11,7 +11,7 @@ Public headers live under `include/chargerlib/`. The four directories below sepa
 | Layer | Responsibility |
 | --- | --- |
 | `core` | WPILib-only IO contracts, simulation, battery load aggregation, struct logging, and vision |
-| `vendors/ctre` | Header-only Phoenix 6 adapters (Talon FX, CANcoder, CANrange, Pigeon) |
+| `vendors/ctre` | Header-only Phoenix 6 adapters (Talon FX/FXS, CANdi, CANcoder, CANrange, Pigeon) |
 | `vendors/rev` | Header-only REVLib SPARK MAX and Flex adapters |
 | `mechanisms` | WPILib-only roller control, angular/linear profiles, limits, telemetry, and visualization |
 
@@ -42,7 +42,7 @@ Install only the dependencies your **whole robot and tests** use. The mixed exam
 | --- | --- | --- |
 | `DigitalSensorIO.hpp` | `DigitalSensorIODIO` (channel, inversion) | `DigitalSensorIOSim::SetTriggered` |
 | `DistanceSensorIO.hpp` | `DistanceSensorIO` | `DistanceSensorIOSim::SetDistance` and `SetDetectionThreshold` |
-| `AbsoluteEncoderIO.hpp` | `DutyCycleEncoderIO` (channel, offset, inversion) | `AbsoluteEncoderIOSim::SetPosition` and `SetVelocity` |
+| `AbsoluteEncoderIO.hpp` | `DutyCycleAbsoluteEncoderIO` (also `DutyCycleEncoderIO`; channel, offset, inversion) | `AbsoluteEncoderIOSim::SetPosition` and `SetVelocity` |
 | `GyroIO.hpp` | `GyroIO::ResetYaw` and `UpdateInputs` | `GyroIOSim.hpp`: set rate, then `Step(dt)` |
 
 Use `SetConnected(false)` on a simulation to exercise disconnect handling. For a custom plant, retain the `BatterySimManager::Registration` returned by `Register` for the load's lifetime. Its callback must read **live supply current**, not a captured initial value. Destroy the registration before the callback's dependencies. Never write simulated battery voltage independently.
@@ -154,6 +154,18 @@ TalonFX enforces supply and stator limits. SPARK Smart Current Limit is motor-si
 
 For an elevator, use `ProfiledLinearMechanism` with, for example, `LinearConfig{"/Subsystems/Elevator", 0_m, 1_m, 0.05_m, {0.8_mps, 2_mps_sq}, 0.01_m}`. Here 0.05 m is the travel per **output** turn, so a 0.5 m goal commands a final reference of 10 output turns. Use a `LinearProfileConstraints` override for slower approaches. The adapter applies the gear ratio, not the mechanism.
 
+### Motor groups and sensors
+
+Pass a fourth constructor argument such as `std::vector<chargerlib::MotorFollower>{{12, false}, {13, true}}` to a Talon or SPARK adapter. IDs must be unique on the leader bus. Use the same controller type and motor model. `opposed` reverses that follower relative to the leader. `MotorInputs.currentDraw` sums supply amps (estimated on REV); position, velocity, applied voltage and temperature are the leader's. Ignore the entire snapshot if `connected` is false. Current limits apply per controller. For `TalonFXSMotorIO` also pass the actual fifth argument, e.g. `::ctre::phoenix6::signals::MotorArrangementValue::NEO_JST` for a NEO with JST feedback. No arrangement is assumed.
+
+`CANcoderIO` natively supports both the CTRE CANcoder and the WCP ThroughBore Encoder Powered by CANcoder (SKU WCP-1655). `CANdiDigitalIO` borrows a Phoenix CANdi and reads `Channel::S1` or `Channel::S2` using the device's configured closed state, then optional inversion. Two channels can share one device. `SparkAbsoluteEncoderIO` borrows `spark.GetAbsoluteEncoder()`; retain its controller and use native Alpha 9 rotations and rotations/second, not RPM or custom conversion factors. DIO derives velocity from shortest turn deltas; sample faster than half a turn per cycle.
+
+### Loaded plants and live tuning
+
+`ArmMotorIOSim` and `ElevatorMotorIOSim` take `(model, physical, motorConfig, battery)`. For example use `ArmSimConfig{2_kg, 0.6_m, -0.1_tr, 0.25_tr, 0_tr}` (uniform rod unless `inertia` is supplied) or `ElevatorSimConfig{5_kg, 0.04_m, 0_m, 1.2_m, 0.2_m}` (drum radius; travel per turn is `2*pi*radius`). Gravity defaults on. Stops are physical, not controller soft limits. Poll `AtMinLimit()` and `AtMaxLimit()` after `Step(dt)`. Both plants use WPILib zero-voltage damping when disabled. All three motor sims self-register once.
+
+For optional live gains initialize a `TunableNumber` with the tuning flag and the corresponding default. On `if (gain.HasChanged())` range-check `gain.Get()`, update the typed `config.position` or `config.velocity` field and call `motor.UpdateGains(config.position, config.velocity)`. Disabled tunables never fire; enabled ones fire once initially, then on changes. Controllers validate and skip unchanged pairs. Tuning does not persist to flash. A rejected setpoint or gain disables output. Reconfigure failed hardware before resuming.
+
 ## Profiles, limits and visualization
 
 `Deploy` uses the configured constraints; `Agitate` overrides both speed and acceleration for that goal. `Stow` returns to the defaults. Both profiles clamp goals to their configured range. Check `AtGoal(tolerance)` rather than assuming that sending a goal means it was reached. Use `Stop()` on interruption. The roller accepts voltage or velocity; `HasGamePiece()` is feedback, not an automatic stop command.
@@ -256,6 +268,20 @@ private:
 ```
 
 Use `result.measurement` only when populated. Do not supply cached orientation from `GyroInputs` when `connected` is false. Enabled tracking rejects malformed MT2 and excessive yaw before fallback. Only absent/no-tag or stale MT2 may fall back to MT1. An absent topic or a double-array publisher awaiting its first sample counts as missing. A wrong topic type, published empty or short array, or nonfinite value anywhere in the 11-field header is malformed (zero tags and timestamp -1). Targeting requires fresh tv, tx, ty and ta, independently of pose selection.
+
+### Camera simulation and driver input
+
+`LimelightVisionIOSim` takes `std::vector<VisionTag>` (`id`, field `Pose3d`) and `CameraSimConfig`. Supply a **camera-to-robot** transform, full FOV angles, range, latency, XY and heading standard deviations and seed. Call `Update(capturePose, deliveryTime)` once per simulated frame. The sim timestamps both estimates at delivery minus latency; it does not buffer pose history. `Heartbeat()` advances on connected updates, independently of tag visibility. `SetConnected(false)` clears the frame. Targeting chooses the largest projected 165 mm square (+tx right, +ty up); areas are image percentages, without occlusion or tag-face modeling.
+
+Configure `SwerveInputStream` with `Deadband(0.08).Exponent(2).Scale(4_mps, 6_rad_per_s).HeadingLock(4, 0, 0.1, 10_deg)`. `Evaluate(x, y, turn, pose, measured, dt)` consumes normalized sticks and measured **field-relative** `ChassisVelocities`, returning field-relative velocities. `AllianceFlip(true)` negates translation only. Manual turn releases lock; `AimAt(fieldPoint, flightTime)` takes priority, subtracting measured translation during flight. Clear with `AimAt(std::nullopt)`. `Collision()` compares measured translational jerk against `CollisionThreshold` (m/s³); this is a one-cycle heuristic. `Reset()` clears history on disable.
+
+### System diagnostics, 3D and offline replay
+
+`TelemetryManager` records loop intervals and cumulative overruns under `/ChargerLib/System`, with a MEDIUM alert above `SetLoopThreshold` (25 ms default). CAN metrics use the supplied port or CAN_S0, warning on three consecutive increases of bus-off or TX-full counters. Host percentages, thermal zone 0 and NT clients refresh once per second. Unsupported measurements are -1. Disk space is for the working filesystem; below 10% raises an alert. `LogConsole(message)` writes timestamped `messages` and `/ChargerLib/Console` records between Start and Close.
+
+`Robot3DPoseLogger::Log(measured, setpoints)` writes Pose3d spans to `/Subsystems/Robot3D/Measured` and `/Subsystems/Robot3D/Setpoint`. Use component order matching the AdvantageScope model; omitting setpoints clears ghosts. Keep sinks alive until the logger is destroyed.
+
+Construct `LogReplayReader` with a filename or a byte span (copied). `reader.ForEach<chargerlib::MotorInputs>("/Lift/MotorInputs", callback)` invokes `callback(timestampNs, snapshot)` in file order and returns the count. The reader preserves WPILib timestamps (microsecond on-disk precision), matches exact struct names, follows entry lifetimes, skips unrelated types and rejects wrong-sized matching records. It does not reschedule commands or reconstruct unlogged state.
 
 ## Build, tuning and device health
 
