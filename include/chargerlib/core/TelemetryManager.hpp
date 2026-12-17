@@ -4,6 +4,8 @@
 #include <memory>
 #include "wpi/units/time.hpp"
 #include <optional>
+#include <string_view>
+#include "chargerlib/core/GyroIO.hpp"
 
 #include "chargerlib/core/BuildInfo.hpp"
 #include "wpi/datalog/DataLog.hpp"
@@ -30,6 +32,13 @@ public:
     void Start(std::optional<wpi::CANPort> port, wpi::log::DataLog& log,
                wpi::nt::NetworkTableInstance instance, BuildInfo build = BuildInfo::Current());
     void Update();
+    // Push fresh samples each cycle. Missing samples never retain healthy status.
+    struct SystemInputs {
+        std::optional<GyroInputs> imu{};
+        std::string_view networkStatus{};
+        std::optional<double> canFramesPerSecond{};
+    };
+    void Update(const SystemInputs& system);
     void SetLoopThreshold(wpi::units::second_t threshold);
     bool LoopAlertActive() const;
     void LogConsole(std::string_view message);

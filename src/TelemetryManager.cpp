@@ -16,6 +16,7 @@
 #include "wpi/driverstation/RobotState.hpp"
 #include "wpi/system/DataLogManager.hpp"
 #include "wpi/system/RobotController.hpp"
+#include "wpi/system/WPILibVersion.hpp"
 
 #ifndef CHARGERLIB_GIT_SHA
 #define CHARGERLIB_GIT_SHA "unknown"
@@ -58,6 +59,14 @@ BuildInfo BuildInfo::Current() {
 }
 
 namespace {
+std::string OSVersion() {
+#ifdef __linux__
+    std::string release;
+    if (std::getline(std::ifstream{"/proc/sys/kernel/osrelease"}, release)) return "Linux " + release;
+#endif
+    return std::string{BuildInfo::Current().target};
+}
+
 template<class Entry, class Publisher>
 struct Metric {
     Entry entry;
@@ -71,9 +80,22 @@ struct TelemetryManager::Diagnostics {
     using Alert = wpi::util::Alert;
     using Number = Metric<wpi::log::DoubleLogEntry, wpi::nt::DoublePublisher>;
     using Count = Metric<wpi::log::IntegerLogEntry, wpi::nt::IntegerPublisher>;
+    using Text = Metric<wpi::log::StringLogEntry, wpi::nt::StringPublisher>;
     wpi::log::DataLog& log;
     wpi::nt::NetworkTableInstance nt;
     wpi::CANPort bus;
+    Text StringMetric(std::string_view key) {
+        const auto path = std::format("/ChargerLib/System/{}", key);
+        return {{log, path}, nt.GetStringTopic(path).Publish()};
+    }
+    Text os = StringMetric("OSVersion"), version = StringMetric("WPILibVersion"),
+         buildVersion = StringMetric("BuildVersion"), network = StringMetric("Network/Status");
+    using Flag = Metric<wpi::log::BooleanLogEntry, wpi::nt::BooleanPublisher>;
+    Flag Boolean(std::string_view key) {
+        const auto path = std::format("/ChargerLib/System/{}", key);
+        return {{log, path}, nt.GetBooleanTopic(path).Publish()};
+    }
+    Flag active = Boolean("LoopAlertActive"), imuConnected = Boolean("IMU/Connected");
     Number Numeric(std::string_view key) {
         const auto path = std::format("/ChargerLib/System/{}", key);
         return {{log, path}, nt.GetDoubleTopic(path).Publish()};
@@ -82,9 +104,12 @@ struct TelemetryManager::Diagnostics {
         const auto path = std::format("/ChargerLib/System/{}", key);
         return {{log, path}, nt.GetIntegerTopic(path).Publish()};
     }
+    Number yaw = Numeric("IMU/YawTurns"), pitch = Numeric("IMU/PitchTurns"),
+           roll = Numeric("IMU/RollTurns"), yawRate = Numeric("IMU/YawRateTurnsPerSecond");
     Number loop = Numeric("LoopTimeSeconds"), utilization = Numeric("CAN/Utilization"),
            cpu = Numeric("CPUPercent"), ram = Numeric("RAMPercent"), temperature = Numeric("TemperatureCelsius"),
-           disk = Numeric("DiskFreePercent");
+           disk = Numeric("DiskFreePercent"), thresholdSeconds = Numeric("LoopThresholdSeconds"),
+           excess = Numeric("LoopOverrunSeconds"), fps = Numeric("CAN/FramesPerSecond");
     Count overruns = Counter("LoopOverruns"), clients = Counter("NTClientCount"),
           off = Counter("CAN/BusOff"), full = Counter("CAN/TxFull"),
           rx = Counter("CAN/RxErrors"), tx = Counter("CAN/TxErrors");
@@ -148,12 +173,27 @@ struct TelemetryManager::Diagnostics {
         }
         names.Write(list);
     }
-    void Update(double threshold) {
+    void Update(double threshold, const SystemInputs& samples) {
         const auto now = HAL_GetMonotonicTime();
         const double elapsed = last && now > *last ? static_cast<double>(now - *last) * 1e-9 : 0;
         last = now;
         loop.Write(elapsed);
         slow.Set(elapsed > threshold);
+        active.Write(elapsed > threshold);
+        thresholdSeconds.Write(threshold);
+        excess.Write(std::max(0., elapsed - threshold));
+        const double rate = samples.canFramesPerSecond.value_or(-1);
+        fps.Write(std::isfinite(rate) && rate >= 0 ? rate : -1.);
+        network.Write(samples.networkStatus.empty() ? std::string_view{"unavailable"} : samples.networkStatus);
+        auto orientation = samples.imu.value_or(GyroInputs{});
+        if (!std::isfinite(orientation.yaw.value()) || !std::isfinite(orientation.pitch.value()) ||
+            !std::isfinite(orientation.roll.value()) || !std::isfinite(orientation.yawRate.value()))
+            orientation = {};
+        imuConnected.Write(orientation.connected);
+        yaw.Write(orientation.yaw.value());
+        pitch.Write(orientation.pitch.value());
+        roll.Write(orientation.roll.value());
+        yawRate.Write(orientation.yawRate.value());
         if (elapsed > threshold) ++overrunCount;
         overruns.Write(overrunCount);
         const auto status = wpi::RobotController::GetCANStatus(bus);
@@ -218,6 +258,9 @@ void TelemetryManager::Start(std::optional<wpi::CANPort> port, wpi::log::DataLog
         metadata[i].Set(values[i]);
     }
     diagnostics = std::make_unique<Diagnostics>(log, instance, port.value_or(wpi::CANPort::CAN_S0));
+    diagnostics->os.Write(OSVersion());
+    diagnostics->version.Write(std::string_view{GetWPILibVersion()});
+    diagnostics->buildVersion.Write(std::format("{} {} {}", build.commit, build.timestamp, build.configuration));
     started = true;
 
     if (!port) {
@@ -259,10 +302,14 @@ void TelemetryManager::Close() {
 }
 
 void TelemetryManager::Update() {
+    Update(SystemInputs{});
+}
+
+void TelemetryManager::Update(const SystemInputs& system) {
     if (!started) {
         return;
     }
-    diagnostics->Update(loopThreshold.value());
+    diagnostics->Update(loopThreshold.value(), system);
     const auto time = wpi::MatchState::GetMatchTime().value();
     const bool isDisabled = wpi::RobotState::IsDisabled();
     const auto volts = wpi::RobotController::GetBatteryVoltage().value();

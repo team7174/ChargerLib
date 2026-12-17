@@ -73,7 +73,7 @@ See `README.md` for wiring examples, device behavior and release checks.
 - Test normal operation, boundaries, invalid inputs, disconnects, disable and
   recovery in the host. Check core and mechanisms compile without vendor paths.
 - From the **2027-TEMPLATE host root**, run `.\gradlew.bat build` after each
-  logical component and before finishing. This library has no standalone wrapper.
+  logical component. Also pass `-I ChargerLib/tests/include-tests.gradle` to run library tests.
 - Require zero warnings, passing Desktop Debug and Release Catch2 tests and
   successful SystemCore Debug and Release cross-compiles and links. Distinguish
   cached results from fresh runs. Cross-compilation is not a hardware test.

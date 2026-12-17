@@ -1,0 +1,14 @@
+// Opt in from the host with -I ChargerLib/tests/include-tests.gradle.
+gradle.beforeProject { project ->
+    if (project == project.rootProject) {
+        project.afterEvaluate {
+            project.model {
+                testSuites {
+                    wpilibUserProgramCatch2Test {
+                        sources.cpp.source.srcDir project.file('ChargerLib/tests')
+                    }
+                }
+            }
+        }
+    }
+}

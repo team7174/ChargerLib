@@ -9,6 +9,8 @@
 #include "wpi/system/DataLogManager.hpp"
 #include "wpi/util/struct/Struct.hpp"
 
+#define LOG_STRUCT_INPUTS(logger, inputs) ((logger).Log((inputs)))
+
 namespace chargerlib {
 
 // Keep the destinations alive through this logger's lifetime. Automatic NT

@@ -166,6 +166,14 @@ Pass a fourth constructor argument such as `std::vector<chargerlib::MotorFollowe
 
 For optional live gains initialize a `TunableNumber` with the tuning flag and the corresponding default. On `if (gain.HasChanged())` range-check `gain.Get()`, update the typed `config.position` or `config.velocity` field and call `motor.UpdateGains(config.position, config.velocity)`. Disabled tunables never fire; enabled ones fire once initially, then on changes. Controllers validate and skip unchanged pairs. Tuning does not persist to flash. A rejected setpoint or gain disables output. Reconfigure failed hardware before resuming.
 
+### Turrets, pinion calibration and presets
+
+`TurretMechanism` borrows a calibrated motor reporting continuous output turns. Configure both soft stops or neither. `SetPosition` selects an explicit turn count; `SetWrappedPosition` chooses the nearest legal equivalent heading, or the angularly closest stop if unreachable. `atGoal` refers to the resolved setpoint and requires low velocity. `SetVelocity` blocks outward travel at a stop. Software stops are sampled, not braking-distance guarantees. Call `Periodic()` even when disabled, `Stop()` on interruption, and reissue after feedback loss. Inspect `/MotorInputs` and `/State` below the configured root.
+
+`EasyCRT{60, 13, 17, 2.0}` describes a 60-tooth gear turning twice per mechanism turn. Supply zero-corrected pinion angles signed in the direction of common travel. `Solve(a,b)` returns output turns modulo `Period()` (LCM of pinion teeth divided by common teeth and ratio). `Solve(a,b,low,high)` selects the cycle nearest the range midpoint and clamps. Require travel shorter than one period; invalid readings/ranges and half-step ties return `nullopt`. Combined tooth error must stay below half the pinion GCD. Check both sensors' health before calibration.
+
+`MechanismPresets.hpp` provides `FlywheelPreset(config)` (coast) and `ClimberPreset(config)` (brake). Pass `.motor` to IO and `.Roller(root)` to a roller. Tune `.velocityTolerance` and `.jamCurrent`; `Jammed(inputs)` is instantaneous, so gate on commanded motion and debounce startup. Brake neutral is not an active load hold. On arm/elevator sims `HomeTriggered()` follows `AtMinLimit()`; `SetHomeTrigger(true/false)` injects a switch reading and `std::nullopt` restores automatic behavior without moving either hard stop.
+
 ## Profiles, limits and visualization
 
 `Deploy` uses the configured constraints; `Agitate` overrides both speed and acceleration for that goal. `Stow` returns to the defaults. Both profiles clamp goals to their configured range. Check `AtGoal(tolerance)` rather than assuming that sending a goal means it was reached. Use `Stop()` on interruption. The roller accepts voltage or velocity; `HasGamePiece()` is feedback, not an automatic stop command.
@@ -277,6 +285,10 @@ Configure `SwerveInputStream` with `Deadband(0.08).Exponent(2).Scale(4_mps, 6_ra
 
 ### System diagnostics, 3D and offline replay
 
+System metadata includes `OSVersion` (Linux kernel release or platform fallback), `WPILibVersion` and `BuildVersion`. `Update({gyroInputs, radioStatus, framesPerSecond})` accepts optional host samples; Alpha 8 CAN status lacks frame counts. Missing samples yield disconnected `IMU`, `unavailable` network status and -1 FPS. `LoopAlertActive`, `LoopThresholdSeconds` and `LoopOverrunSeconds` show when and by how much a loop exceeded its budget. `LOG_STRUCT_INPUTS(logger, inputs)` forwards one snapshot to both sinks.
+
+Call `Robot3DPoseLogger::ComputeChain(links, base)` separately for measured and desired `Transform3d` sequences. Each local transform follows the previous pose; the optional base defaults to identity and is excluded from the returned vector. Start a separate chain for each branch, then concatenate in component order before `Log`.
+
 `TelemetryManager` records loop intervals and cumulative overruns under `/ChargerLib/System`, with a MEDIUM alert above `SetLoopThreshold` (25 ms default). CAN metrics use the supplied port or CAN_S0, warning on three consecutive increases of bus-off or TX-full counters. Host percentages, thermal zone 0 and NT clients refresh once per second. Unsupported measurements are -1. Disk space is for the working filesystem; below 10% raises an alert. `LogConsole(message)` writes timestamped `messages` and `/ChargerLib/Console` records between Start and Close.
 
 `Robot3DPoseLogger::Log(measured, setpoints)` writes Pose3d spans to `/Subsystems/Robot3D/Measured` and `/Subsystems/Robot3D/Setpoint`. Use component order matching the AdvantageScope model; omitting setpoints clears ghosts. Keep sinks alive until the logger is destroyed.
@@ -358,6 +370,8 @@ Gyro V2 appends a connection byte; old logs retain their original schema. Phoeni
 Treat `wpi::util::Struct<T>` as a wire format. Keep `GetTypeName`, `GetSchema`, `GetSize`, `Pack` and `Unpack` consistent in field order, widths, units and byte offsets. Register nested schemas where needed. Never serialize native padding. Test known bytes as well as round trips. For incompatible changes (including appending a field), give the changed type a new wire name, e.g. `ChargerLibGyroInputsV2` for the connection byte. Version affected enclosing schemas too. Preserve old schema definitions in historical logs and support their names in downstream readers; a new serializer does not migrate existing `.wpilog` files.
 
 ### Upgrade and release checks
+
+The host's normal suite does not scan this submodule. From the host root also run `./gradlew.bat build -I ChargerLib/tests/include-tests.gradle --console=plain` to include the library Catch2 cases in both desktop variants without changing the robot build.
 
 Use a clean host checkout with the intended library revision. Align GradleRIO, installed WPILib artifacts, C++ toolchains and the host's Phoenix 6 and REVLib manifests. Compare the resolved headers and release notes, not a previous season's examples. Recheck units, NT timestamp scale, struct layout, signal freshness, current limits and controller slots. Keep SDK changes inside the adapters.
 

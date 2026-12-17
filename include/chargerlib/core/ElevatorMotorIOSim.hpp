@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "chargerlib/core/MotorIOSim.hpp"
 #include "wpi/simulation/ElevatorSim.hpp"
 
@@ -16,7 +17,10 @@ public:
                    MotorConfig config, BatterySimManager& battery);
     bool AtMinLimit() const { return plant.HasHitLowerLimit(); }
     bool AtMaxLimit() const { return plant.HasHitUpperLimit(); }
+    bool HomeTriggered() const { return homeOverride.value_or(AtMinLimit()); }
+    void SetHomeTrigger(std::optional<bool> triggered) { homeOverride = triggered; }
 private:
+    std::optional<bool> homeOverride;
     void Advance(wpi::units::volt_t voltage, wpi::units::second_t dt, bool coast) override;
     double direction;
     double circumference;

@@ -1,5 +1,7 @@
 #pragma once
 #include <span>
+#include <vector>
+#include "wpi/math/geometry/Transform3d.hpp"
 #include "wpi/datalog/DataLog.hpp"
 #include "wpi/math/geometry/struct/Pose3dStruct.hpp"
 #include "wpi/nt/NetworkTableInstance.hpp"
@@ -21,6 +23,17 @@ class Robot3DPoseLogger {
         }
     } measured, ghost;
 public:
+    // Each link is relative to its predecessor. The base is not an output link.
+    static std::vector<Pose> ComputeChain(std::span<const wpi::math::Transform3d> links,
+                                          Pose base = {}) {
+        std::vector<Pose> poses;
+        poses.reserve(links.size());
+        for (const auto& link : links) {
+            base = base.TransformBy(link);
+            poses.push_back(base);
+        }
+        return poses;
+    }
     Robot3DPoseLogger(wpi::log::DataLog& log = wpi::DataLogManager::GetLog(),
                       wpi::nt::NetworkTableInstance nt = wpi::nt::NetworkTableInstance::GetDefault())
         : measured{log, nt, "/Subsystems/Robot3D/Measured"}, ghost{log, nt, "/Subsystems/Robot3D/Setpoint"} {}
