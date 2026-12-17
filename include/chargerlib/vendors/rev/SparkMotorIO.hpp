@@ -1,0 +1,292 @@
+#pragma once
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <exception>
+#include <format>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+
+#include "chargerlib/core/MotorIO.hpp"
+#include "rev/ClosedLoopTypes.h"
+#include "rev/ConfigureTypes.h"
+#include "rev/REVLibError.h"
+#include "rev/SparkClosedLoopController.h"
+#include "rev/SparkFlex.h"
+#include "rev/SparkMax.h"
+#include "rev/SparkRelativeEncoder.h"
+#include "rev/config/SparkFlexConfig.h"
+#include "rev/config/SparkMaxConfig.h"
+#include "rev/util/Signal.h"
+#include "wpi/hardware/bus/CANPort.hpp"
+#include "wpi/system/DataLogManager.hpp"
+
+namespace chargerlib::rev {
+namespace detail {
+
+inline constexpr double kNominalVolts = 12.0;
+inline constexpr int kSignalPeriodMs = 20;
+inline constexpr auto kStaleAfter = std::chrono::milliseconds{5 * kSignalPeriodMs};
+
+struct NativeGains {
+    double p, i, d, s, v, a;
+};
+
+struct Settings {
+    double ratio;
+    bool inverted, brake;
+    int smartAmps;
+    NativeGains position, velocity;
+};
+
+inline double Checked(double value) {
+    if (!std::isfinite(value)) {
+        throw std::invalid_argument{"SPARK native values must be finite"};
+    }
+    return value;
+}
+
+template <typename Gains>
+NativeGains MapGains(const Gains& gains, double errorScale, double ratio) {
+    // SPARK PID uses duty cycle and milliseconds; MotorIO uses volts and seconds.
+    // Normalize with the same nominal voltage used by the hardware compensation.
+    // FF is voltage-based, with velocity in rotor RPM and acceleration in RPM/s.
+    return {Checked((gains.kP.value() / kNominalVolts) / errorScale),
+            Checked((gains.kI.value() / (1000.0 * kNominalVolts)) / errorScale),
+            Checked((gains.kD.value() / errorScale) * (1000.0 / kNominalVolts)),
+            gains.kS.value(), Checked(gains.kV.value() / (60.0 * ratio)),
+            Checked(gains.kA.value() / (60.0 * ratio))};
+}
+
+inline Settings BuildConfiguration(const MotorConfig& config) {
+    config.Validate();
+    const double amps = config.statorCurrentLimit.value();
+    if (amps < 1.0 || amps > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument{"SPARK Smart Current Limit must be at least 1 A and fit in an int"};
+    }
+    const double rpmScale = Checked(60.0 * config.gearRatio);
+    // Round down so the hardware limit never exceeds the requested limit.
+    return {config.gearRatio, config.inverted, config.brakeMode, static_cast<int>(std::floor(amps)),
+            MapGains(config.position, config.gearRatio, config.gearRatio),
+            MapGains(config.velocity, rpmScale, config.gearRatio)};
+}
+
+template <typename Config>
+void PopulateConfig(Config& dst, const Settings& settings) {
+    using ::rev::spark::ClosedLoopSlot;
+    using IdleMode = ::rev::spark::SparkBaseConfig::IdleMode;
+    // Smart Current Limit is motor-side, not a supply limit. The caller must
+    // select a motor-appropriate limit, particularly for a NEO 550.
+    dst.Inverted(settings.inverted)
+        .SetIdleMode(settings.brake ? IdleMode::kBrake : IdleMode::kCoast)
+        .SmartCurrentLimit(settings.smartAmps, settings.smartAmps)
+        .VoltageCompensation(kNominalVolts);
+    dst.closedLoop.SetFeedbackSensor(::rev::spark::FeedbackSensor::kPrimaryEncoder);
+    const auto apply = [&](ClosedLoopSlot slot, const NativeGains& g) {
+        dst.closedLoop.Pid(g.p, g.i, g.d, slot);
+        // Firmware ignores kV in plain position mode and kA outside MAXMotion.
+        dst.closedLoop.feedForward.sva(g.s, g.v, g.a, slot);
+    };
+    apply(ClosedLoopSlot::kSlot0, settings.position);
+    apply(ClosedLoopSlot::kSlot1, settings.velocity);
+    dst.signals.PrimaryEncoderPositionAlwaysOn(true)
+        .PrimaryEncoderVelocityAlwaysOn(true)
+        .PrimaryEncoderPositionPeriodMs(kSignalPeriodMs)
+        .PrimaryEncoderVelocityPeriodMs(kSignalPeriodMs)
+        .AppliedOutputPeriodMs(kSignalPeriodMs)
+        .BusVoltagePeriodMs(kSignalPeriodMs)
+        .OutputCurrentPeriodMs(kSignalPeriodMs)
+        .MotorTemperaturePeriodMs(kSignalPeriodMs);
+}
+
+inline double RotorTurns(wpi::units::turn_t target, double ratio) {
+    return Checked(Checked(target.value()) * ratio);
+}
+
+inline double RotorRPM(wpi::units::turns_per_second_t target, double ratio) {
+    return Checked(Checked(target.value()) * (60.0 * ratio));
+}
+
+struct Sample {
+    ::rev::util::Signal<double> turns, rpm, duty, busVolts, outputAmps, tempC;
+};
+
+class Freshness {
+public:
+    using Time = std::chrono::steady_clock::time_point;
+
+    bool Accept(const Sample& sample, Time now) {
+        const std::array signals{&sample.turns, &sample.rpm, &sample.duty, &sample.busVolts,
+                                 &sample.outputAmps, &sample.tempC};
+        bool baseline = !lastPoll || now - *lastPoll >= kStaleAfter;
+        lastPoll = now;
+        for (std::size_t i = 0; i < signals.size(); ++i) {
+            if (!signals[i]->IsValid()) {
+                lastPoll.reset();
+                return false;
+            }
+            baseline |= signals[i]->GetTimestamp() < channels[i].timestamp;
+        }
+        bool ready = !baseline;
+        for (std::size_t i = 0; i < signals.size(); ++i) {
+            const auto stamp = signals[i]->GetTimestamp();
+            auto& channel = channels[i];
+            if (baseline) {
+                channel = {stamp, now, false};
+            } else if (stamp != channel.timestamp) {
+                channel = {stamp, now, true};
+            }
+            if (now - channel.lastChange >= kStaleAfter) {
+                channel.advanced = false;
+            }
+            ready &= channel.advanced;
+        }
+        return ready;
+    }
+
+private:
+    struct Channel {
+        std::uint64_t timestamp{};
+        Time lastChange{};
+        bool advanced = false;
+    };
+    std::array<Channel, 6> channels{};
+    std::optional<Time> lastPoll;
+};
+
+inline wpi::units::ampere_t EstimateSupply(double outputAmps, double duty) {
+    // Ideal input current estimate; ignores losses and does not model regeneration.
+    return wpi::units::ampere_t{std::abs(outputAmps * duty)};
+}
+
+inline MotorInputs UpdateSnapshot(MotorInputs& cache, Freshness& freshness, const Sample& sample,
+                                  double ratio, Freshness::Time now) {
+    if (freshness.Accept(sample, now)) {
+        const double turns = sample.turns.Get() / ratio;
+        const double tps = sample.rpm.Get() / (60.0 * ratio);
+        const double duty = sample.duty.Get();
+        const double busVolts = sample.busVolts.Get();
+        const double amps = sample.outputAmps.Get();
+        const double tempC = sample.tempC.Get();
+        if (std::isfinite(turns) && std::isfinite(tps) && std::isfinite(duty) && std::abs(duty) <= 1.0 &&
+            std::isfinite(busVolts) && busVolts >= 0 && std::isfinite(amps) && std::isfinite(tempC)) {
+            cache = {wpi::units::turn_t{turns}, wpi::units::turns_per_second_t{tps},
+                     wpi::units::volt_t{duty * busVolts}, EstimateSupply(amps, duty),
+                     wpi::units::celsius_t{tempC}, true};
+            return cache;
+        }
+    }
+    auto out = cache;
+    out.connected = false;
+    return out;
+}
+
+template <typename Spark, typename Config>
+class SparkMotorIO final : public MotorIO {
+    using ControlType = ::rev::spark::SparkLowLevel::ControlType;
+    using ClosedLoopSlot = ::rev::spark::ClosedLoopSlot;
+    struct ValidatedConfig {};
+
+public:
+    // supplyCurrentLimit is validated but not enforced by SPARK hardware.
+    explicit SparkMotorIO(wpi::CANPort port, int deviceId, MotorConfig config)
+        : SparkMotorIO{ValidatedConfig{}, port, deviceId, BuildConfiguration(config)} {}
+
+    SparkMotorIO(const SparkMotorIO&) = delete;
+    SparkMotorIO& operator=(const SparkMotorIO&) = delete;
+    SparkMotorIO(SparkMotorIO&&) = delete;
+    SparkMotorIO& operator=(SparkMotorIO&&) = delete;
+
+    void UpdateInputs(MotorInputs& out) const override {
+        if (!configured) {
+            out = cache;
+            out.connected = false;
+            return;
+        }
+        const auto& encoder = motor->GetEncoder();
+        const Sample sample{encoder.GetPosition(), encoder.GetVelocity(), motor->GetAppliedOutput(),
+                            motor->GetBusVoltage(), motor->GetOutputCurrent(), motor->GetMotorTemperature()};
+        out = UpdateSnapshot(cache, freshness, sample, ratio, std::chrono::steady_clock::now());
+    }
+
+    void SetVoltage(wpi::units::volt_t voltage) override {
+        Send(Checked(voltage.value()), ControlType::kVoltage, ClosedLoopSlot::kSlot0);
+    }
+
+    void SetPosition(wpi::units::turn_t target) override {
+        Send(RotorTurns(target, ratio), ControlType::kPosition, ClosedLoopSlot::kSlot0);
+    }
+
+    void SetVelocity(wpi::units::turns_per_second_t target) override {
+        Send(RotorRPM(target, ratio), ControlType::kVelocity, ClosedLoopSlot::kSlot1);
+    }
+
+    void Disable() override {
+        if (motor) {
+            motor->Disable();
+        }
+    }
+
+private:
+    SparkMotorIO(ValidatedConfig, wpi::CANPort port, int deviceId, const Settings& settings) : ratio{settings.ratio} {
+        Initialize(port, deviceId, settings);
+    }
+
+    void Initialize(wpi::CANPort port, int deviceId, const Settings& settings) {
+        try {
+            Config config;
+            PopulateConfig(config, settings);
+            motor.emplace(port, deviceId, ::rev::spark::SparkLowLevel::MotorType::kBrushless);
+            auto status = motor->SetCANTimeout(50);
+            if (status == ::rev::REVLibError::kOk) {
+                // Persist once at startup so a controller reboot retains the safety settings.
+                status = motor->Configure(config, ::rev::ResetMode::kResetSafeParameters,
+                                          ::rev::PersistMode::kPersistParameters);
+            }
+            if (status == ::rev::REVLibError::kOk) {
+                configured = true;
+                return;
+            }
+            FailInitialization(deviceId, std::format("REV status {}", static_cast<int>(status)));
+        } catch (const std::exception& error) {
+            FailInitialization(deviceId, error.what());
+        } catch (...) {
+            FailInitialization(deviceId, "unknown vendor exception");
+        }
+    }
+
+    void FailInitialization(int deviceId, std::string_view reason) {
+        try {
+            Disable();
+        } catch (...) {
+            // The controller may be unreachable; commands remain suppressed.
+        }
+        constexpr auto model = std::is_same_v<Config, ::rev::spark::SparkFlexConfig> ? "Flex" : "MAX";
+        wpi::DataLogManager::Log(std::format("ChargerLib: SPARK {} {} initialization failed: {}; output suppressed",
+                                             model, deviceId, reason));
+    }
+
+    void Send(double target, ControlType mode, ClosedLoopSlot slot) {
+        if (configured && motor->GetClosedLoopController().SetSetpoint(target, mode, slot) != ::rev::REVLibError::kOk) {
+            Disable();
+        }
+    }
+
+    const double ratio;
+    mutable std::optional<Spark> motor;  // REV's encoder accessor is not const.
+    bool configured = false;
+    mutable MotorInputs cache;
+    mutable Freshness freshness;
+};
+
+}  // namespace detail
+
+using SparkFlexMotorIO = detail::SparkMotorIO<::rev::spark::SparkFlex, ::rev::spark::SparkFlexConfig>;
+using SparkMaxMotorIO = detail::SparkMotorIO<::rev::spark::SparkMax, ::rev::spark::SparkMaxConfig>;
+
+}  // namespace chargerlib::rev
