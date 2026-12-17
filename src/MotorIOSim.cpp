@@ -20,8 +20,9 @@ auto MakePlant(const wpi::math::DCMotor& motor, wpi::units::kilogram_square_mete
     return wpi::math::Models::SingleJointedArmFromPhysicalConstants(motor, inertia, config.gearRatio);
 }
 
-void RequireFinite(double value) {
+void RequireFinite(MotorIO& motor, double value) {
     if (!std::isfinite(value)) {
+        motor.Disable();
         throw std::invalid_argument{"Motor setpoint must be finite"};
     }
 }
@@ -43,19 +44,19 @@ void MotorIOSim::UpdateInputs(MotorInputs& out) const {
 }
 
 void MotorIOSim::SetVoltage(wpi::units::volt_t voltage) {
-    RequireFinite(voltage.value());
+    RequireFinite(*this, voltage.value());
     voltageTarget = voltage;
     SelectMode(Mode::Voltage);
 }
 
 void MotorIOSim::SetPosition(wpi::units::turn_t target) {
-    RequireFinite(target.value());
+    RequireFinite(*this, target.value());
     positionTarget = target;
     SelectMode(Mode::Position);
 }
 
 void MotorIOSim::SetVelocity(wpi::units::turns_per_second_t target) {
-    RequireFinite(target.value());
+    RequireFinite(*this, target.value());
     velocityTarget = target;
     SelectMode(Mode::Velocity);
 }
@@ -119,6 +120,7 @@ wpi::units::volt_t MotorIOSim::ClosedLoop(Error error, const Gains& gains, wpi::
 
 void MotorIOSim::Step(wpi::units::second_t dt) {
     if (!std::isfinite(dt.value()) || dt.value() <= 0.0) {
+        Disable();
         throw std::invalid_argument{"Motor simulation timestep must be positive and finite"};
     }
     const double direction = config.inverted ? -1.0 : 1.0;

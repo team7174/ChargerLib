@@ -1,0 +1,4 @@
+*.wpilog
+logs/
+build/
+implementation_plan.md

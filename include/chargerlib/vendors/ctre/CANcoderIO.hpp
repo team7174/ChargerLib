@@ -42,7 +42,8 @@ public:
         using ::ctre::phoenix6::BaseStatusSignal;
         out = sample.Poll(configured, [&] {
             return BaseStatusSignal::RefreshAll(false, position, velocity).IsOK() &&
-                   BaseStatusSignal::IsAllGood(position, velocity);
+                   BaseStatusSignal::IsAllGood(position, velocity) &&
+                   detail::Fresh(position) && detail::Fresh(velocity) && detail::FiniteSignals(position, velocity);
         }, [&] {
             return AbsoluteEncoderInputs{position.GetValue(), velocity.GetValue()};
         });

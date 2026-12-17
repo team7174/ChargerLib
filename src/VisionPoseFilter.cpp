@@ -87,13 +87,16 @@ VisionFilterResult VisionPoseFilter::Evaluate(const VisionInputs& inputs, turns_
 
     if (!headingSeed) {
         const auto& estimate = inputs.megaTag2;
-        if (estimate.tagCount > 0 && std::abs(yawRate.value()) > config.maxMegaTag2YawRate.value()) {
+        if (estimate.tagCount < 0 || (estimate.tagCount == 0 && !Nonnegative(estimate.timestamp.value()))) {
+            return Reject(Reason::MalformedMegaTag2);
+        }
+        if (std::abs(yawRate.value()) > config.maxMegaTag2YawRate.value()) {
             return Reject(Reason::ExcessiveYawRate);
         }
         const auto reason = Validate(estimate, false, now, lastAcceptedTimestamp, config);
         if (reason == Reason::None) return accept(estimate, VisionSource::MegaTag2);
         if (!config.allowMegaTag1Fallback ||
-            (reason != Reason::NoTags && reason != Reason::InvalidTimestamp && reason != Reason::StaleTimestamp)) {
+            (reason != Reason::NoTags && reason != Reason::StaleTimestamp)) {
             return Reject(reason);
         }
     }

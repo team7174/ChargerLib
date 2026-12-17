@@ -39,7 +39,9 @@ public:
         using ::ctre::phoenix6::BaseStatusSignal;
         out = sample.Poll(configured, [&] {
             return BaseStatusSignal::RefreshAll(false, distance, detected, strength).IsOK() &&
-                   BaseStatusSignal::IsAllGood(distance, detected, strength);
+                   BaseStatusSignal::IsAllGood(distance, detected, strength) &&
+                   detail::Fresh(distance) && detail::Fresh(detected) && detail::Fresh(strength) &&
+                   detail::FiniteSignals(distance, strength);
         }, [&] {
             return DistanceSensorInputs{distance.GetValue(), detected.GetValue(), strength.GetValue().value()};
         });

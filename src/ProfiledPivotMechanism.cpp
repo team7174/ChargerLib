@@ -28,28 +28,23 @@ ProfiledPivotMechanism::ProfiledPivotMechanism(MotorIO& motor, PivotConfig confi
     }
 }
 
-void ProfiledPivotMechanism::TryCalibrate() {
+std::optional<turn_t> ProfiledPivotMechanism::ResolveAbsolute() const {
     const double raw = absolute.absolutePosition.value();
-    if (!absolute.connected || !std::isfinite(raw) || raw < 0.0 || raw >= 1.0 || !detail::HasFeedback(inputs)) {
-        return;
-    }
+    if (!absolute.connected || !std::isfinite(raw) || raw < 0.0 || raw >= 1.0) return std::nullopt;
     const double angle = raw - std::fmod(config.absoluteZeroOffset.value(), 1.0);
     const double first = std::ceil(config.minPosition.value() - angle);
     const double last = std::floor(config.maxPosition.value() - angle);
     // Beyond double's consecutive-integer range we cannot prove uniqueness.
-    if (first != last || !std::isfinite(first) || std::abs(first) >= 0x1p53) return;
+    if (first != last || !std::isfinite(first) || std::abs(first) >= 0x1p53) return std::nullopt;
     const turn_t resolved{angle + first};
-    const auto candidate = resolved - inputs.position;
-    if (resolved >= config.minPosition && resolved <= config.maxPosition && detail::Finite(candidate) &&
-        detail::Finite(config.minPosition - candidate) && detail::Finite(config.maxPosition - candidate)) {
-        offset = candidate;
-    }
+    if (resolved < config.minPosition || resolved > config.maxPosition) return std::nullopt;
+    return resolved;
 }
 
 void ProfiledPivotMechanism::SetGoal(turn_t target, std::optional<ProfileConstraints> constraints) {
-    detail::RequireFinite(target);
+    detail::RequireFinite(*this, target);
     const auto selected = constraints.value_or(config.constraints);
-    selected.Validate();
+    detail::ValidateConstraints(*this, selected);
     if (!IsCalibrated()) return;
     limits = selected;
     goal = std::clamp(target, config.minPosition, config.maxPosition);
@@ -57,7 +52,7 @@ void ProfiledPivotMechanism::SetGoal(turn_t target, std::optional<ProfileConstra
 }
 
 void ProfiledPivotMechanism::SetVoltage(volt_t requested) {
-    detail::RequireFinite(requested);
+    detail::RequireFinite(*this, requested);
     if (!IsCalibrated()) return;
     reference.reset();
     voltage = requested;
@@ -65,12 +60,12 @@ void ProfiledPivotMechanism::SetVoltage(volt_t requested) {
 }
 
 void ProfiledPivotMechanism::Stop() {
-    motor.Disable();
     command = ProfiledMode::Disabled;
     reference.reset();
     goal = {};
     voltage = {};
     state = {.measuredPosition = state.measuredPosition};
+    motor.Disable();
 }
 
 bool ProfiledPivotMechanism::AtGoal(turn_t tolerance) const {
@@ -85,13 +80,35 @@ void ProfiledPivotMechanism::Periodic(second_t dt) {
         Stop();
         throw std::invalid_argument{"Mechanism timestep must be positive and finite"};
     }
+    const auto previous = inputs;
     motor.UpdateInputs(inputs);
     if (encoder) encoder->UpdateInputs(absolute);
-    if (!IsCalibrated()) {
+    // A reboot can zero the relative sensor even between two successful polls.
+    // Allow one sample of skew plus the configured position uncertainty.
+    const auto travel = std::max(std::abs(previous.velocity.value()), std::abs(inputs.velocity.value())) * dt.value();
+    const auto slack = config.continuityTolerance.value() + 2 * travel;
+    const bool jump = detail::HasFeedback(previous) &&
+        std::abs((inputs.position - previous.position).value()) > slack;
+    const auto angle = ResolveAbsolute();
+    if (encoder && (!detail::HasFeedback(inputs) || jump || (absolute.connected && !angle))) {
+        offset.reset();
+    } else if (angle && !offset) {
         Stop();
-        TryCalibrate();
+        const auto candidate = *angle - inputs.position;
+        if (detail::Finite(candidate) && detail::Finite(config.minPosition - candidate) &&
+            detail::Finite(config.maxPosition - candidate)) offset = candidate;
     }
     const auto measured = inputs.position + offset.value_or(turn_t{});
+    if (angle && offset) {
+        // Never let the skew allowance mask a disagreement about an end stop.
+        // Invalidate before either control mode can drive toward a false limit.
+        const bool limitConflict = (*angle >= config.maxPosition && measured < config.maxPosition) ||
+                                   (*angle <= config.minPosition && measured > config.minPosition);
+        if (limitConflict || !detail::Finite(measured) ||
+            std::abs((*angle - measured).value()) > config.absoluteTolerance.value() + travel) {
+            offset.reset();
+        }
+    }
     const bool valid = IsCalibrated() && detail::HasFeedback(inputs) && detail::Finite(measured);
     state = {.measuredPosition = valid ? measured : turn_t{}};
     if (!valid || wpi::RobotState::IsDisabled()) {

@@ -15,7 +15,9 @@ void RequireFinite(double value) {
 }  // namespace
 
 void GyroIOSim::UpdateInputs(GyroInputs& out) const {
-    out = inputs;
+    if (inputs.connected) cache = inputs;
+    out = cache;
+    out.connected = inputs.connected;
 }
 
 void GyroIOSim::ResetYaw(wpi::units::turn_t yaw) {

@@ -29,7 +29,7 @@ struct MegaTag1Estimate {
 
 struct MegaTag2Estimate {
     wpi::math::Pose2d pose{};
-    wpi::units::second_t timestamp{};
+    wpi::units::second_t timestamp{}; // With zero tags: 0 = absent, -1 = malformed NT payload.
     std::int32_t tagCount = 0;
     wpi::units::meter_t avgTagDistance{};
     double avgTagArea = 0.0;

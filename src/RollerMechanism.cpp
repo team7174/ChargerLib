@@ -19,19 +19,19 @@ RollerMechanism::RollerMechanism(MotorIO& motor, RollerConfig config, wpi::log::
       stateLog{this->config.telemetryRoot + "/State", log, instance} {}
 
 void RollerMechanism::SetVoltage(wpi::units::volt_t voltage) {
-    detail::RequireFinite(voltage);
+    detail::RequireFinite(*this, voltage);
     command = {.mode = RollerMode::Voltage, .targetVoltage = voltage};
 }
 
 void RollerMechanism::SetVelocity(wpi::units::turns_per_second_t target) {
-    detail::RequireFinite(target);
+    detail::RequireFinite(*this, target);
     command = {.mode = RollerMode::Velocity, .targetVelocity = target};
 }
 
 void RollerMechanism::Stop() {
-    motor.Disable();
     command = {};
     state = {.gamePieceDetected = state.gamePieceDetected};
+    motor.Disable();
 }
 
 bool RollerMechanism::AtVelocity(wpi::units::turns_per_second_t tolerance) const {

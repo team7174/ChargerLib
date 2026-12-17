@@ -215,15 +215,15 @@ public:
     }
 
     void SetVoltage(wpi::units::volt_t voltage) override {
-        Send(Checked(voltage.value()), ControlType::kVoltage, ClosedLoopSlot::kSlot0);
+        Send([&] { return Checked(voltage.value()); }, ControlType::kVoltage, ClosedLoopSlot::kSlot0);
     }
 
     void SetPosition(wpi::units::turn_t target) override {
-        Send(RotorTurns(target, ratio), ControlType::kPosition, ClosedLoopSlot::kSlot0);
+        Send([&] { return RotorTurns(target, ratio); }, ControlType::kPosition, ClosedLoopSlot::kSlot0);
     }
 
     void SetVelocity(wpi::units::turns_per_second_t target) override {
-        Send(RotorRPM(target, ratio), ControlType::kVelocity, ClosedLoopSlot::kSlot1);
+        Send([&] { return RotorRPM(target, ratio); }, ControlType::kVelocity, ClosedLoopSlot::kSlot1);
     }
 
     void Disable() override {
@@ -271,9 +271,15 @@ private:
                                              model, deviceId, reason));
     }
 
-    void Send(double target, ControlType mode, ClosedLoopSlot slot) {
-        if (configured && motor->GetClosedLoopController().SetSetpoint(target, mode, slot) != ::rev::REVLibError::kOk) {
+    void Send(auto convert, ControlType mode, ClosedLoopSlot slot) {
+        try {
+            const double target = convert();
+            if (configured && motor->GetClosedLoopController().SetSetpoint(target, mode, slot) != ::rev::REVLibError::kOk) {
+                Disable();
+            }
+        } catch (...) {
             Disable();
+            throw;
         }
     }
 

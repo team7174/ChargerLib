@@ -12,8 +12,8 @@ namespace wpi { class MechanismLigament2d; }
 
 namespace chargerlib {
 
-// IO and ligament are borrowed. The encoder establishes a software frame once
-// at startup; no commands submitted before that calibration are replayed.
+// IO and ligament are borrowed. The encoder establishes and checks the software
+// frame; commands submitted before calibration are never replayed.
 class ProfiledPivotMechanism {
 public:
     ProfiledPivotMechanism(MotorIO& motor, PivotConfig config, AbsoluteEncoderIO* encoder = nullptr,
@@ -35,7 +35,7 @@ public:
 
 private:
     using Profile = wpi::math::TrapezoidProfile<wpi::units::turns>;
-    void TryCalibrate();
+    std::optional<wpi::units::turn_t> ResolveAbsolute() const;
 
     MotorIO& motor;
     PivotConfig config;

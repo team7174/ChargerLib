@@ -20,11 +20,16 @@ This example uses a Talon FX pivot and a SPARK Flex roller. On Desktop, the same
 #include <utility>
 
 #include "chargerlib/core/MotorIOSim.hpp"
+#include "chargerlib/core/BatterySimManager.hpp"
+#include "chargerlib/core/DigitalSensorIO.hpp"
+#include "chargerlib/core/MotorIO.hpp"
 #include "chargerlib/mechanisms/ProfiledPivotMechanism.hpp"
 #include "chargerlib/mechanisms/RollerMechanism.hpp"
 #include "chargerlib/vendors/ctre/TalonFXMotorIO.hpp"
 #include "chargerlib/vendors/rev/SparkMotorIO.hpp"
 #include "wpi/framework/RobotBase.hpp"
+#include "wpi/hardware/bus/CANPort.hpp"
+#include "wpi/math/system/DCMotor.hpp"
 
 namespace intake_example {
 using namespace chargerlib;
@@ -105,7 +110,9 @@ private:
 }  // namespace intake_example
 ```
 
-Own one `BatterySimManager` for the robot, constructed before its simulated motors. Call `Periodic(dt)` on all mechanisms, then on Desktop step all simulated motors, then call `battery.Update()` **once** for the entire robot. `MotorIOSim` already registers its live current; do not register it again. Pivot deploy, agitate, and stow all use the same adapter position gains (Slot 0). Only the reference trajectory changes. A roller can also accept a `DistanceSensorIO*` such as `ctre::CANrangeDistanceIO`: either connected sensor may report a piece.
+Own one `BatterySimManager` before its simulated motors. Call `Periodic(dt)` on profiles and `Periodic()` on rollers, then step simulated motors and call `battery.Update()` **once** for the robot. `MotorIOSim` registers itself. The template also registers drive and steer supply current once; do not add either load again. Pivot trajectories share position Slot 0. A roller accepts a `DistanceSensorIO*` such as `chargerlib::ctre::CANrangeDistanceIO`; either connected sensor may report a piece.
+
+TalonFX enforces supply and stator limits. SPARK Smart Current Limit is motor-side only (rounded down); supply draw is an estimate from duty and output current, **not** a supply cap. Simulation always applies both limits, uses 25 °C and ignores regenerative charging. Its position loop uses PID + kS and velocity uses PID + kS + kV. Plain setpoints carry no acceleration request. Verify polarity, limit behavior and gains on hardware.
 
 For an elevator, use `ProfiledLinearMechanism` with, for example, `LinearConfig{"/Subsystems/Elevator", 0_m, 1_m, 0.05_m, {0.8_mps, 2_mps_sq}, 0.01_m}`. Here 0.05 m is the travel per **output** turn, so a 0.5 m goal commands a final reference of 10 output turns. Use a `LinearProfileConstraints` override for slower approaches. The adapter applies the gear ratio, not the mechanism.
 
@@ -117,6 +124,7 @@ Use one filter per camera and the local NT clock for capture timestamps. The fol
 #include <memory>
 
 #include "chargerlib/core/VisionPoseFilter.hpp"
+#include "chargerlib/core/VisionIO.hpp"
 #include "wpi/driverstation/RobotState.hpp"
 #include "wpi/framework/RobotBase.hpp"
 #include "wpi/nt/ntcore_cpp.hpp"
@@ -126,7 +134,7 @@ using namespace chargerlib;
 using namespace wpi::units;
 using namespace wpi::units::literals;
 
-second_t Now() { return second_t{static_cast<double>(wpi::nt::Now()) * 1e-6}; }
+second_t Now() { return second_t{static_cast<double>(wpi::nt::Now()) * 1e-9}; }
 
 class Camera {
 public:
@@ -160,12 +168,28 @@ private:
 }  // namespace vision_example
 ```
 
-Use `result.measurement` only when populated; otherwise `result.reason` explains why the frame was rejected.
+Use `result.measurement` only when populated. Do not supply cached orientation from `GyroInputs` when `connected` is false. Enabled tracking rejects malformed MT2 and excessive yaw before fallback. Only absent/no-tag or stale MT2 may fall back to MT1. An absent topic or a double-array publisher awaiting its first sample counts as missing. A wrong topic type, published empty or short array, or nonfinite value anywhere in the 11-field header is malformed (zero tags and timestamp -1). Targeting requires fresh tv, tx, ty and ta, independently of pose selection.
+
+## Build, tuning and device health
+
+MSVC reports Debug or Release. SystemCore GCC exposes identical preprocessor flags for `-Og -g` and `-O2`, so both report `Optimized` unless you supply a `CHARGERLIB_BUILD_CONFIG` string literal. This avoids mislabeling a debug binary as release.
+
+The template uses `2027_alpha7` as the installer directory containing Alpha 8 Maven artifacts. The default team is 7174; for 8427 use `gradlew.bat build -PteamNumber=8427` and configure the correct team before deploying. Test paths live outside deploy. The template sets `deleteOldFiles = true`, so a static-file deployment removes obsolete files from the target deploy directory, including old test autos.
+
+Keep `TelemetryManager` scoped to the robot and destroy it before its sinks. `Close()` releases sampled entries and NT publishers without stopping the shared log. Call it before an earlier sink shutdown. It is safe to repeat or restart after closing.
+
+No Gradle edits, generated files or Git executable are needed. Include `chargerlib/core/BuildInfo.hpp` for `chargerlib::BuildInfo::Current()`. `TelemetryManager::Start` publishes Commit, Ref, Dirty, Timestamp, Configuration and Target once under `/ChargerLib/Build/` on NT and WPILOG. The timestamp is `__DATE__` and `__TIME__` when the telemetry implementation was compiled, not deployment time. Configuration and platform are inferred from compiler macros. Commit, ref and dirty status default to `unknown`; optionally supply string-literal definitions `CHARGERLIB_GIT_SHA`, `CHARGERLIB_GIT_BRANCH`, `CHARGERLIB_GIT_DIRTY` when compiling ChargerLib. TimeSeconds, Disabled, BatteryVolts and optional ChannelAmps also go to both sinks. Automatic NT logging may provide an additional NT-prefixed copy.
+
+Include `chargerlib/core/TunableNumber.hpp` and keep a `chargerlib::TunableNumber gain{"Intake/Gain", 0.2, tuningEnabled}` alive after RobotBase initialization. The flag defaults to false: no publisher, just the finite default. When enabled the WPILib tunables backend drives `gain.Get()`; nonfinite values fall back to the default. Read it in the control loop and apply range checks and units. It does not automatically reconfigure hardware gains stored at construction.
+
+Include `chargerlib/core/ConnectionAlertMonitor.hpp`, keep a `chargerlib::ConnectionAlertMonitor warnings;` and call `warnings.Update("Intake motor", inputs.connected)` after each read. Use distinct, stable device names; a reconnect clears only that warning. Alpha 8 calls its yellow warning severity `wpi::util::Alert::Level::MEDIUM`.
+
+Gyro V2 appends a connection byte; old logs retain their original schema. Phoenix signals must have good status, finite values and valid timestamps no older than 100 ms (1 s for device temperature). SPARK requires all six channels to advance after baseline and within 100 ms. Invalid motor requests clear output before throwing. A TalonFX control error attempts neutral and invalidates the next snapshot so mechanisms discard the request.
 
 ## AdvantageScope, visualization, and safety
 
 - Each mechanism logs `<root>/MotorInputs` and `<root>/State` to both NT and WPILOG. Plot goal, setpoint, and measured position from the profile state in AdvantageScope. An encoder-equipped pivot also logs `<root>/AbsoluteEncoderInputs` and `<root>/Calibrated`. Its `MotorInputs` still reports the raw motor frame. Pass an explicit DataLog and NT instance to the constructor to isolate tests.
 - For visualization, include `wpi/smartdashboard/Mechanism2d.hpp`, `wpi/smartdashboard/MechanismLigament2d.hpp`, and `wpi/telemetry/Telemetry.hpp`. Create a `wpi::Mechanism2d`, obtain a root with `canvas.GetRoot("Pivot", 0.5, 0.5)`, and append a ligament with `root->Append<wpi::MechanismLigament2d>("Arm", 0.35, 0_deg)`. Pass the ligament to the pivot (angle) or linear mechanism (length, at 1 canvas unit per meter). After the mechanisms update, call `wpi::telemetry::Log("IntakeMechanism", canvas)` each loop. The Alpha 8 `RobotBase` setup registers the default NT telemetry backend and publishes this under `/Telemetry/IntakeMechanism`. Tests that run without a `RobotBase` must register their own backend to publish a canvas. No SmartDashboard or Sendable calls are needed.
 - Borrowed IO, sensors, log sinks, and ligaments must outlive the mechanism. Commands take effect during `Periodic`; `Stop()` disables immediately. Keep calling periodic while disabled so commands are discarded and not replayed upon enable.
-- If a pivot uses an absolute encoder, it stays disabled until the adjusted reading maps to exactly one legal position. It latches a software offset without resetting the motor encoder, then requires a fresh command. Do not use a one-turn sensor alone where multiple startup positions can produce the same reading.
+- An encoder-equipped pivot needs a unique absolute solution and a fresh command after startup or calibration loss. A relative jump beyond `continuityTolerance` (default 0.025 turns) plus twice the larger adjacent speed times dt invalidates calibration. Connected absolute feedback must resolve uniquely within limits and agree with the relative frame within `absoluteTolerance` (default 0.005 turns) plus one sample of travel. An absolute end stop overrides an interior relative reading even within that allowance. Absolute-only loss retains a continuous relative frame but removes that independent check. Do not use a one-turn sensor alone where multiple startup positions can produce the same reading.
 - Profile velocity limits constrain the **reference**, not physical velocity. A moving reference can take time to decelerate after a slower constraint is selected. Software position limits guard output commands; inertia or external loads can still carry the mechanism past a bound. Use hardware protection where required.

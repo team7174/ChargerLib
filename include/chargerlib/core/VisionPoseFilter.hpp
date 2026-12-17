@@ -11,7 +11,7 @@ enum class VisionRejectReason {
     None, Disconnected, NoTags, NonFinite, InvalidTimestamp, FutureTimestamp, StaleTimestamp,
     DuplicateTimestamp, OutOfOrderTimestamp, OutOfBounds, ExcessiveYawRate, InvalidDistance,
     TooFarSingleTag, TooFarMultiTag, TagAreaTooSmall, MissingAmbiguity, HighAmbiguity,
-    InsufficientTagsForHeading
+    InsufficientTagsForHeading, MalformedMegaTag2
 };
 
 struct VisionMeasurement {

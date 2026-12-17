@@ -12,9 +12,11 @@ public:
     void SetYawRate(wpi::units::turns_per_second_t rate);
     void SetTilt(wpi::units::turn_t pitch, wpi::units::turn_t roll);
     void Step(wpi::units::second_t dt);
+    void SetConnected(bool connected) { inputs.connected = connected; }
 
 private:
-    GyroInputs inputs;
+    GyroInputs inputs{.connected = true};
+    mutable GyroInputs cache;
 };
 
 }  // namespace chargerlib

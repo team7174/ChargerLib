@@ -21,28 +21,28 @@ ProfiledLinearMechanism::ProfiledLinearMechanism(MotorIO& motor, LinearConfig co
       stateLog{this->config.telemetryRoot + "/State", log, instance} {}
 
 void ProfiledLinearMechanism::SetGoal(meter_t target, std::optional<LinearProfileConstraints> constraints) {
-    detail::RequireFinite(target);
+    detail::RequireFinite(*this, target);
     const auto selected = constraints.value_or(config.constraints);
-    selected.Validate();
+    detail::ValidateConstraints(*this, selected);
     limits = selected;
     goal = std::clamp(target, config.minPosition, config.maxPosition);
     command = ProfiledMode::ProfiledPosition;
 }
 
 void ProfiledLinearMechanism::SetVoltage(volt_t requested) {
-    detail::RequireFinite(requested);
+    detail::RequireFinite(*this, requested);
     reference.reset();
     voltage = requested;
     command = ProfiledMode::Voltage;
 }
 
 void ProfiledLinearMechanism::Stop() {
-    motor.Disable();
     command = ProfiledMode::Disabled;
     reference.reset();
     goal = {};
     voltage = {};
     state = {.measuredPosition = state.measuredPosition};
+    motor.Disable();
 }
 
 bool ProfiledLinearMechanism::AtGoal(meter_t tolerance) const {

@@ -45,6 +45,8 @@ void PivotConfig::Validate() const {
     ValidateLimits(minPosition.value(), maxPosition.value());
     ValidateTolerance(positionTolerance.value());
     constraints.Validate();
+    ValidateTolerance(continuityTolerance.value());
+    ValidateTolerance(absoluteTolerance.value());
     if (!std::isfinite(absoluteZeroOffset.value())) {
         throw std::invalid_argument{"Absolute zero offset must be finite"};
     }

@@ -17,10 +17,21 @@ Config Validated(Config config) {
 template <typename Unit>
 bool Finite(Unit value) { return std::isfinite(value.value()); }
 
-template <typename Unit>
-void RequireFinite(Unit value) {
+template <typename Mechanism, typename Unit>
+void RequireFinite(Mechanism& mechanism, Unit value) {
     if (!Finite(value)) {
+        mechanism.Stop();
         throw std::invalid_argument{"Mechanism command must be finite"};
+    }
+}
+
+template <typename Mechanism, typename Constraints>
+void ValidateConstraints(Mechanism& mechanism, const Constraints& limits) {
+    try {
+        limits.Validate();
+    } catch (const std::invalid_argument&) {
+        mechanism.Stop();
+        throw;
     }
 }
 

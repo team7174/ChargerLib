@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "chargerlib/core/GyroIO.hpp"
+#include "chargerlib/vendors/ctre/detail/ConnectedSample.hpp"
 #include "ctre/phoenix6/CANBus.hpp"
 #include "ctre/phoenix6/Pigeon2.hpp"
 #include "ctre/phoenix6/StatusSignal.hpp"
@@ -19,15 +20,16 @@ public:
 
     void UpdateInputs(GyroInputs& out) const override {
         using ::ctre::phoenix6::BaseStatusSignal;
-        const auto status = BaseStatusSignal::RefreshAll(false, yaw, pitch, roll, yawRate);
-        if (status.IsOK() && BaseStatusSignal::IsAllGood(yaw, pitch, roll, yawRate)) {
-            inputs = {yaw.GetValue(), pitch.GetValue(), roll.GetValue(), yawRate.GetValue()};
-        }
-        out = inputs;
+        out = sample.Poll(true, [&] {
+            return BaseStatusSignal::RefreshAll(false, yaw, pitch, roll, yawRate).IsOK() &&
+                   BaseStatusSignal::IsAllGood(yaw, pitch, roll, yawRate) &&
+                   detail::Fresh(yaw) && detail::Fresh(pitch) && detail::Fresh(roll) && detail::Fresh(yawRate) &&
+                   detail::FiniteSignals(yaw, pitch, roll, yawRate);
+        }, [&] { return GyroInputs{yaw.GetValue(), pitch.GetValue(), roll.GetValue(), yawRate.GetValue()}; });
     }
 
     void ResetYaw(wpi::units::turn_t target) override {
-        if (!std::isfinite(target.value())) {
+        if (!std::isfinite(wpi::units::degree_t{target}.value())) {
             throw std::invalid_argument{"Pigeon yaw must be finite"};
         }
         if (!pigeon.SetYaw(wpi::units::degree_t{target}, wpi::units::second_t{0.1}).IsOK()) {
@@ -41,7 +43,7 @@ private:
     decltype(pigeon.GetPitch(false)) pitch = pigeon.GetPitch(false);
     decltype(pigeon.GetRoll(false)) roll = pigeon.GetRoll(false);
     decltype(pigeon.GetAngularVelocityZWorld(false)) yawRate = pigeon.GetAngularVelocityZWorld(false);
-    mutable GyroInputs inputs;
+    mutable detail::ConnectedSample<GyroInputs> sample;
 };
 
 }  // namespace chargerlib::ctre

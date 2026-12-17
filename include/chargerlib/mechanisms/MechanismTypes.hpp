@@ -40,6 +40,8 @@ struct PivotConfig {
     wpi::units::turn_t minPosition{}, maxPosition{};
     ProfileConstraints constraints;
     wpi::units::turn_t positionTolerance{}, absoluteZeroOffset{};
+    wpi::units::turn_t continuityTolerance{0.025}; // Relative step allowance beyond velocity-based travel.
+    wpi::units::turn_t absoluteTolerance{0.005}; // Sensor disagreement beyond one sample of skew.
     void Validate() const;
 };
 
