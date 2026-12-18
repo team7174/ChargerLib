@@ -1,4 +1,11 @@
 #include <array>
+#include <fstream>
+#include "chargerlib/core/BatteryHealthMonitor.hpp"
+#include "chargerlib/core/DutyCycleAbsoluteEncoderIO.hpp"
+#include "chargerlib/core/LogHealthMonitor.hpp"
+#include "chargerlib/core/SystemCoreGyroIO.hpp"
+#include "chargerlib/core/MotorIOSim.hpp"
+#include "wpi/simulation/DutyCycleEncoderSim.hpp"
 #include <limits>
 #include <map>
 #include <memory>
@@ -84,9 +91,163 @@ TEST_CASE("Unit metadata reaches direct log and live diagnostics") {
     check("/ChargerLib/System/LoopTimeSeconds", "seconds");
     check("/ChargerLib/System/IMU/YawRateTurnsPerSecond", "turns/s");
     check("/ChargerLib/Power/BatteryVolts", "volts");
+    check("/ChargerLib/Power/EstimatedInternalResistanceOhms", "ohms");
+    check("/ChargerLib/Power/RestingVolts", "volts");
+    check("/ChargerLib/Power/MinVoltage", "volts");
+    check("/ChargerLib/System/Radio/RSSI", "dBm");
+    for (int i = 0; i < 5; ++i) {
+        auto root = "/ChargerLib/System/CAN/can_s" + std::to_string(i);
+        check(root + "/Utilization", "ratio");
+        check(root + "/MaxBandwidth", "bits/s");
+        check(root + "/FramesPerSecond", "Hz");
+    }
     check("/ChargerLib/Swerve/Jerk", "m/s^3");
     check("/ChargerLib/Swerve/Ax", "m/s^2");
     check("/ChargerLib/Swerve/SkidRatio", "ratio");
+}
+
+TEST_CASE("SystemCore IMU desktop fallback and per-port overrides") {
+    Logs logs;
+    TelemetryManager manager;
+    manager.Start(std::nullopt, logs.writer, logs.nt);
+    TelemetryManager::SystemInputs inputs;
+    for (auto mount : {wpi::OnboardIMU::LANDSCAPE, wpi::OnboardIMU::PORTRAIT}) {
+        SystemCoreGyroIO gyro{mount};
+        gyro.ResetYaw(1_tr);
+        gyro.Feed(inputs);
+        REQUIRE(inputs.imu);
+        CHECK_FALSE(inputs.imu->connected);
+        CHECK(inputs.imu->yaw == 0_tr);
+    }
+    auto load = logs.nt.GetDoubleTopic("/ChargerLib/System/CAN/can_s4/Utilization").Subscribe(-2);
+    auto fd = logs.nt.GetBooleanTopic("/ChargerLib/System/CAN/can_s4/CanFD").Subscribe(false);
+    inputs.canBuses[4] = CanBusSample{true, true, 0.35, 8000000, 1200, 1, 2, 3, 4};
+    manager.Update(inputs);
+    CHECK(load.Get() == 0.35);
+    CHECK(fd.Get());
+    inputs.canBuses[4]->utilization = invalid.value();
+    manager.Update(inputs);
+    CHECK(load.Get() == -1);
+    CHECK_FALSE(fd.Get());
+}
+
+TEST_CASE("VH-109 nested network, bad link, parse failure and recovery") {
+    const std::string good = R"({"mode":"STA","networkStatus6":{"ssid":"7174","isLinked":true,"channel":5,"signalDbm":-51,"signalNoiseRatio":23,"txRateMbps":12,"rxRateMbps":8}})";
+    std::optional<std::string> body = good;
+    RadioStatusPoller radio{"", [&] { return body; }};
+    radio.PollOnce();
+    auto s = radio.Latest();
+    REQUIRE(s.linked);
+    CHECK(s.ssid == "7174"); CHECK(s.mode == "STA"); CHECK(s.channel == 5);
+    CHECK(s.rssi == -51); CHECK(s.snr == 23); CHECK(s.txMbps == 12); CHECK(s.rxMbps == 8);
+    body = R"({"isLinked":true,"rssi":-90})";
+    radio.PollOnce();
+    CHECK(radio.Latest().badLink);
+    body = "{";
+    radio.PollOnce();
+    CHECK_FALSE(radio.Latest().available);
+    CHECK_FALSE(radio.AlertActive());
+    body.reset();
+    radio.PollOnce();
+    CHECK(radio.AlertActive());
+    body = good;
+    radio.PollOnce();
+    CHECK_FALSE(radio.AlertActive());
+    Logs logs;
+    TelemetryManager manager;
+    manager.Start(std::nullopt, logs.writer, logs.nt);
+    auto network = logs.nt.GetStringTopic("/ChargerLib/System/Network/Status").Subscribe("");
+    manager.Update({.radio = radio.Latest()});
+    CHECK(network.Get() == "connected");
+}
+
+TEST_CASE("Battery load steps, invalid gaps, sag and recovery") {
+    BatteryHealthMonitor monitor;
+    monitor.Update(12_V, 0_A);
+    auto h = monitor.Update(11_V, 50_A);
+    CHECK(h.estimatedInternalResistanceOhms == Catch::Approx(0.02));
+    CHECK(h.restingVolts == Catch::Approx(12));
+    CHECK_FALSE(monitor.AlertActive());
+    monitor.Update(volt_t{invalid.value()}, 50_A);
+    CHECK(monitor.Update(8_V, 20_A).estimatedInternalResistanceOhms == Catch::Approx(0.02));
+    CHECK(monitor.AlertActive());
+    CHECK(monitor.Update(12_V, 21_A).minVoltage == 8);
+    CHECK_FALSE(monitor.AlertActive());
+}
+
+TEST_CASE("High resistance alone activates the battery alert") {
+    BatteryHealthMonitor weak;
+    weak.Update(12_V, 0_A);
+    CHECK(weak.Update(10_V, 50_A).weakBattery);
+    CHECK(weak.AlertActive());
+}
+
+TEST_CASE("DIO raw zero, reverse, wrap and reconnect") {
+    DutyCycleAbsoluteEncoderIO encoder{1, 0.25_tr, true};
+    wpi::sim::DutyCycleEncoderSim pin{1};
+    AbsoluteEncoderInputs input;
+    pin.SetConnected(false);
+    encoder.UpdateInputs(input);
+    CHECK_FALSE(input.connected);
+    pin.SetConnected(true);
+    pin.Set(0.30);
+    encoder.UpdateInputs(input);
+    CHECK(input.connected);
+    CHECK(input.absolutePosition.value() == Catch::Approx(0.95));
+    CHECK(input.velocity == 0_tps);
+}
+
+TEST_CASE("Shared simulation voltage and feedback ramps stop immediately") {
+    MotorConfig cfg;
+    cfg.openLoopRampPeriod = -1_s;
+    CHECK_THROWS(cfg.Validate());
+    cfg.openLoopRampPeriod = 1_s;
+    cfg.closedLoopRampPeriod = second_t{invalid.value()};
+    CHECK_THROWS(cfg.Validate());
+    cfg.closedLoopRampPeriod = 2_s;
+    cfg.position.kP = 10_V / 1_tr;
+    BatterySimManager battery;
+    MotorIOSim motor{wpi::math::DCMotor::KrakenX60(), kilogram_square_meter_t{0.1}, cfg, battery};
+    MotorInputs sample;
+    motor.SetVoltage(10_V);
+    motor.Step(20_ms);
+    motor.UpdateInputs(sample);
+    CHECK(sample.appliedVoltage.value() == Catch::Approx(0.24));
+    motor.Disable();
+    motor.UpdateInputs(sample);
+    CHECK(sample.appliedVoltage == 0_V);
+    motor.SetPosition(1_tr);
+    motor.Step(20_ms);
+    motor.UpdateInputs(sample);
+    CHECK(sample.appliedVoltage.value() == Catch::Approx(0.12));
+}
+
+TEST_CASE("USB pre-sync files, clock changes, writer stall, low space and recovery") {
+    namespace fs = std::filesystem;
+    using M = LogHealthMonitor;
+    const auto t = M::Clock::now();
+    const auto dir = fs::temp_directory_path() / ("charger-" + std::to_string(t.time_since_epoch().count()));
+    REQUIRE(fs::create_directory(dir));
+    fs::path file = "WPILIB_1970-test.wpilog";
+    std::ofstream{dir / file} << "test";
+    M monitor{dir, std::numeric_limits<std::uintmax_t>::max()};
+    CHECK(monitor.Update(file, true, {}, {}, t) == file);
+    CHECK_FALSE(monitor.WallClockValid());
+    auto synced = std::chrono::sys_days{std::chrono::year{2026}/1/1};
+    file = monitor.Update(file, true, {}, synced, t);
+    CHECK(monitor.WallClockValid());
+    CHECK(file.string().starts_with("20260101"));
+    CHECK(fs::file_size(dir / file) == 4);
+    monitor.Update(file, false, {}, synced, t + std::chrono::seconds{6});
+    CHECK(monitor.Stalled());
+    std::ofstream{dir / file, std::ios::app} << "x";
+    monitor.Update(file, false, {}, synced, t + std::chrono::seconds{7});
+    CHECK_FALSE(monitor.Stalled());
+    CHECK(monitor.LowSpace());
+    fs::remove(dir / file);
+    fs::remove(dir);
+    monitor.Update(file);
+    CHECK(monitor.Missing());
 }
 
 TEST_CASE("Auto chooser logs the effective name and ordered choices only on changes") {

@@ -45,6 +45,7 @@ struct Settings {
     bool inverted, brake;
     int smartAmps;
     NativeGains position, velocity;
+    double openSeconds, closedSeconds;
 };
 
 /// Reject nonfinite values before sending controller requests.
@@ -79,7 +80,8 @@ inline Settings BuildConfiguration(const MotorConfig& config) {
     // Round down so the hardware limit never exceeds the requested limit.
     return {config.gearRatio, config.inverted, config.brakeMode, static_cast<int>(std::floor(amps)),
             MapGains(config.position, config.gearRatio, config.gearRatio),
-            MapGains(config.velocity, rpmScale, config.gearRatio)};
+            MapGains(config.velocity, rpmScale, config.gearRatio),
+            config.openLoopRampPeriod.value(), config.closedLoopRampPeriod.value()};
 }
 
 /// Apply feedback, slot gains and signal settings to the vendor configuration.
@@ -89,6 +91,9 @@ void PopulateConfig(Config& dst, const Settings& settings) {
     using IdleMode = ::rev::spark::SparkBaseConfig::IdleMode;
     // Smart Current Limit is motor-side, not a supply limit. The caller must
     // select a motor-appropriate limit, particularly for a NEO 550.
+    // Startup resets safe parameters. Preserve the legacy zero-ramp configuration.
+    if (settings.openSeconds > 0 || settings.closedSeconds > 0)
+        dst.OpenLoopRampRate(settings.openSeconds).ClosedLoopRampRate(settings.closedSeconds);
     dst.Inverted(settings.inverted)
         .SetIdleMode(settings.brake ? IdleMode::kBrake : IdleMode::kCoast)
         .SmartCurrentLimit(settings.smartAmps, settings.smartAmps)

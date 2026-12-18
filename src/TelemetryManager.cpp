@@ -1,4 +1,5 @@
 #include "chargerlib/core/TelemetryManager.hpp"
+#include "chargerlib/core/BatteryHealthMonitor.hpp"
 #include "chargerlib/core/UnitMetadata.hpp"
 
 #include <algorithm>
@@ -30,6 +31,14 @@
 #endif
 
 namespace chargerlib {
+
+CanBusSample CanBusMonitor::Read(wpi::CANPort port) {
+    try {
+        const auto s = wpi::RobotController::GetCANStatus(port);
+        return {true, false, s.percentBusUtilization, -1, -1, s.busOffCount, s.txFullCount,
+                s.receiveErrorCount, s.transmitErrorCount};
+    } catch (const std::exception&) { return {}; }
+}
 
 BuildInfo BuildInfo::Current() {
 #if defined(CHARGERLIB_BUILD_CONFIG)
@@ -104,6 +113,44 @@ struct TelemetryManager::Diagnostics {
     Count Counter(std::string_view key) {
         const auto path = std::format("/ChargerLib/System/{}", key);
         return {{log, path, UnitMetadata::Json("count")}, UnitMetadata::Publish(nt.GetIntegerTopic(path), "count")};
+    }
+    struct Bus {
+        Diagnostics& d;
+        std::string root;
+        Flag available = d.Boolean(root + "Available"), fd = d.Boolean(root + "CanFD");
+        Number load = d.Numeric(root + "Utilization", "ratio"), maxRate = d.Numeric(root + "MaxBandwidth", "bits/s"),
+               frames = d.Numeric(root + "FramesPerSecond", "Hz");
+        Count off = d.Counter(root + "BusOffCount"), full = d.Counter(root + "TxFullCount"),
+              rx = d.Counter(root + "ReceiveErrorCount"), tx = d.Counter(root + "TransmitErrorCount");
+        void Write(CanBusSample s) {
+            if (!s.available || !(s.utilization >= 0 && s.utilization <= 1)) s = {};
+            available.Write(s.available); fd.Write(s.canFD); load.Write(s.utilization);
+            auto rate = [](double x) { return std::isfinite(x) && x >= 0 ? x : -1.; };
+            maxRate.Write(rate(s.maxBandwidth)); frames.Write(rate(s.framesPerSecond));
+            off.Write(s.busOffCount); full.Write(s.txFullCount);
+            rx.Write(s.receiveErrorCount); tx.Write(s.transmitErrorCount);
+        }
+    };
+    Bus buses[5]{{*this, "CAN/can_s0/"}, {*this, "CAN/can_s1/"}, {*this, "CAN/can_s2/"},
+                 {*this, "CAN/can_s3/"}, {*this, "CAN/can_s4/"}};
+    Flag reachable = Boolean("Radio/Available"), linked = Boolean("Radio/Linked"), poor = Boolean("Radio/BadLink");
+    Text mode = StringMetric("Radio/Mode"), ssid = StringMetric("Radio/SSID");
+    Number channel = Numeric("Radio/Channel", "count"), rssi = Numeric("Radio/RSSI", "dBm"),
+           snr = Numeric("Radio/SNR", "dB"), up = Numeric("Radio/TxBandwidth", "Mbps"),
+           down = Numeric("Radio/RxBandwidth", "Mbps");
+    BatteryHealthMonitor battery;
+    Number Power(std::string_view key, std::string_view unit) {
+        const auto path = std::format("/ChargerLib/Power/{}", key);
+        return {{log, path, UnitMetadata::Json(unit)}, UnitMetadata::Publish(nt.GetDoubleTopic(path), unit)};
+    }
+    Number resistance = Power("EstimatedInternalResistanceOhms", "ohms"), rest = Power("RestingVolts", "volts"),
+           minimum = Power("MinVoltage", "volts"), amps = Power("TotalCurrent", "amps");
+    Flag weak{{log, "/ChargerLib/Power/WeakBattery"}, nt.GetBooleanTopic("/ChargerLib/Power/WeakBattery").Publish()};
+    void Battery(double volts, double current) {
+        const auto h = battery.Update(wpi::units::volt_t{volts}, wpi::units::ampere_t{current});
+        amps.Write(std::isfinite(current) && current >= 0 ? current : -1.);
+        resistance.Write(h.estimatedInternalResistanceOhms); rest.Write(h.restingVolts);
+        minimum.Write(h.minVoltage); weak.Write(h.weakBattery);
     }
     Number yaw = Numeric("IMU/YawTurns", "turns"), pitch = Numeric("IMU/PitchTurns", "turns"),
            roll = Numeric("IMU/RollTurns", "turns"), yawRate = Numeric("IMU/YawRateTurnsPerSecond", "turns/s");
@@ -186,7 +233,13 @@ struct TelemetryManager::Diagnostics {
         excess.Write(std::max(0., elapsed - threshold));
         const double rate = samples.canFramesPerSecond.value_or(-1);
         fps.Write(std::isfinite(rate) && rate >= 0 ? rate : -1.);
-        network.Write(samples.networkStatus.empty() ? std::string_view{"unavailable"} : samples.networkStatus);
+        const auto radio = samples.radio.value_or(RadioStatus{});
+        reachable.Write(radio.available); linked.Write(radio.linked); poor.Write(radio.badLink);
+        mode.Write(radio.mode); ssid.Write(radio.ssid); channel.Write(radio.channel);
+        rssi.Write(radio.rssi); snr.Write(radio.snr); up.Write(radio.txMbps); down.Write(radio.rxMbps);
+        const std::string_view link = !radio.available ? "unavailable" : !radio.linked ? "disconnected" :
+                                      radio.badLink ? "degraded" : "connected";
+        network.Write(samples.networkStatus.empty() ? link : samples.networkStatus);
         auto orientation = samples.imu.value_or(GyroInputs{});
         if (!std::isfinite(orientation.yaw.value()) || !std::isfinite(orientation.pitch.value()) ||
             !std::isfinite(orientation.roll.value()) || !std::isfinite(orientation.yawRate.value()))
@@ -198,8 +251,13 @@ struct TelemetryManager::Diagnostics {
         yawRate.Write(orientation.yawRate.value());
         if (elapsed > threshold) ++overrunCount;
         overruns.Write(overrunCount);
-        const auto status = wpi::RobotController::GetCANStatus(bus);
-        utilization.Write(status.percentBusUtilization);
+        const auto status = CanBusMonitor::Read(bus);
+        for (std::size_t i = 0; i < samples.canBuses.size(); ++i) {
+            const auto port = static_cast<wpi::CANPort>(i);
+            buses[i].Write(samples.canBuses[i] ? *samples.canBuses[i] :
+                           port == bus ? status : CanBusMonitor::Read(port));
+        }
+        utilization.Write(status.utilization);
         off.Write(status.busOffCount); full.Write(status.txFullCount);
         rx.Write(status.receiveErrorCount); tx.Write(status.transmitErrorCount);
         streak = status.busOffCount > lastOff || status.txFullCount > lastFull ? std::min(3, streak + 1) : 0;
@@ -321,6 +379,8 @@ void TelemetryManager::Update(const SystemInputs& system) {
     disabledPublisher.Set(isDisabled);
     batteryVolts.Append(volts);
     voltagePublisher.Set(volts);
+    diagnostics->Battery(volts, system.totalCurrent ? system.totalCurrent->value() :
+                               power ? power->GetTotalCurrent() : -1.);
     if (power) {
         const auto currents = power->GetAllCurrents();
         if (currents.size() == static_cast<std::size_t>(channelCount) &&

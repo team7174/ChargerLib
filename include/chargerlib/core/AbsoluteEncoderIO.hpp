@@ -26,26 +26,6 @@ public:
     virtual void UpdateInputs(AbsoluteEncoderInputs& out) const = 0;
 };
 
-/// Duty-cycle encoder with velocity estimated from the shortest turn delta.
-class DutyCycleAbsoluteEncoderIO final : public AbsoluteEncoderIO {
-public:
-    // Subtract raw zero offset before inversion. Velocity aliases at half a turn per sample.
-    /// Set the raw zero in turns before applying inversion.
-    explicit DutyCycleAbsoluteEncoderIO(int channel, wpi::units::turn_t offset = {}, bool inverted = false);
-    /// Sample more often than every half turn to avoid velocity aliasing.
-    void UpdateInputs(AbsoluteEncoderInputs& out) const override;
-
-private:
-    wpi::DutyCycleEncoder encoder;
-    wpi::units::turn_t offset;
-    bool inverted;
-    mutable wpi::units::turn_t lastPosition{};
-    mutable std::optional<std::int64_t> lastTime;
-};
-
-/// Short name for the DIO duty-cycle adapter.
-using DutyCycleEncoderIO = DutyCycleAbsoluteEncoderIO;
-
 /// Injects independent position, velocity and connection readings.
 class AbsoluteEncoderIOSim final : public AbsoluteEncoderIO {
 public:
@@ -90,3 +70,5 @@ struct wpi::util::Struct<chargerlib::AbsoluteEncoderInputs> {
 };
 
 static_assert(wpi::util::StructSerializable<chargerlib::AbsoluteEncoderInputs>);
+// Preserve the original public include.
+#include "chargerlib/core/DutyCycleAbsoluteEncoderIO.hpp"

@@ -73,6 +73,10 @@ struct MotorConfig {
     VelocityGains velocity;
     std::optional<wpi::units::celsius_t> thermalCutoff = std::nullopt;
     wpi::units::celsius_t thermalResumeMargin{5.0};
+    /// Seconds from neutral to full output; zero bypasses slew limiting.
+    wpi::units::second_t openLoopRampPeriod{0.0};
+    /// Position and velocity output ramp, independent of open loop.
+    wpi::units::second_t closedLoopRampPeriod{0.0};
 
     /// Validate both gain sets before replacing them; return false if unchanged.
     bool ReplaceGains(const PositionGains& p, const VelocityGains& v) {
@@ -92,6 +96,10 @@ struct MotorConfig {
 
     /// Reject invalid gearing, current limits or nonfinite gains.
     void Validate() const {
+        for (auto period : {openLoopRampPeriod, closedLoopRampPeriod}) {
+            if (!std::isfinite(period.value()) || period.value() < 0)
+                throw std::invalid_argument{"Invalid motor ramp period"};
+        }
         const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
         const auto validGains = [](const auto& g) {
             const auto valid = [](auto gain) { return std::isfinite(gain.value()) && gain.value() >= 0.0; };

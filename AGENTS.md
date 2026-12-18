@@ -53,6 +53,12 @@ See `README.md` for wiring examples, device behavior and release checks.
 - Share reference seeding, clamping and invalidation across both profile modes.
   Use output turns or meters for Alpha 8 exponential gains, not rotor units.
 - Use `SwerveModuleVelocity` in robot coordinates; reset jerk history after gaps.
+- Keep both MotorPair inputs fresh before commanding either shaft. Preserve paired stops,
+  thermal hysteresis, independent axis limits and common voltage scaling. Never double-count gearing.
+- Keep arm elbow angles relative and verify the X/Z pose chain against Cartesian FK.
+- Use field-frame shot velocities, bounded lead iterations and acceleration only until release.
+  Keep LQR plant units consistent; derive delay compensation from nominal gains, not prior updates.
+- Project signed wheel deltas, not accumulated distances. Reseed each module and estimator together.
 
 - Reject nonfinite (`NaN` or `Inf`) setpoints and voltages. Disable or stop
   output before reporting an error; never leave the previous request active.
@@ -78,6 +84,17 @@ See `README.md` for wiring examples, device behavior and release checks.
   Camera sim receives capture pose and delivery time; never reapply latency.
 - Close every diagnostics entry, including on restart. Replay by exact topic,
   type and size using reader nanoseconds. Never infer a native C++ layout.
+
+## SystemCore diagnostics
+
+- Keep radio HTTP on its worker and filesystem probes off the scheduler. Inject
+  bounded offline fetches and temp paths in tests. Never rename an active
+  DataLogManager file behind its writer or guess the current file by timestamp.
+- Pass fresh IMU, radio, total amps and CAN overrides through `SystemInputs`.
+  Preserve aggregate CAN signals. Never infer FD, bandwidth or current from IDs.
+- Reset battery history on pack changes. Keep ramp periods nonnegative, in
+  seconds, and shared by both vendor families and all simulated plants.
+  Disable immediately; current and voltage bounds take priority over ramping.
 
 ## Verification gate
 

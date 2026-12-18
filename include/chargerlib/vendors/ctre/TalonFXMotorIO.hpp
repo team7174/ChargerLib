@@ -74,6 +74,10 @@ public:
         result.MotorOutput.Inverted = config.inverted ? InvertedValue::Clockwise_Positive :
                                                        InvertedValue::CounterClockwise_Positive;
         result.MotorOutput.NeutralMode = config.brakeMode ? NeutralModeValue::Brake : NeutralModeValue::Coast;
+        result.OpenLoopRamps.VoltageOpenLoopRampPeriod = config.openLoopRampPeriod;
+        result.OpenLoopRamps.DutyCycleOpenLoopRampPeriod = config.openLoopRampPeriod;
+        result.ClosedLoopRamps.VoltageClosedLoopRampPeriod = config.closedLoopRampPeriod;
+        result.ClosedLoopRamps.DutyCycleClosedLoopRampPeriod = config.closedLoopRampPeriod;
         result.CurrentLimits.SupplyCurrentLimit = config.supplyCurrentLimit;
         result.CurrentLimits.SupplyCurrentLimitEnable = true;
         result.CurrentLimits.SupplyCurrentLowerTime = wpi::units::second_t{0};

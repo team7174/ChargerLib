@@ -53,13 +53,53 @@ Paths below start at `include/chargerlib/`. For example, use `#include "chargerl
 | | [`mechanisms/ProfiledPivotMechanism.hpp`](include/chargerlib/mechanisms/ProfiledPivotMechanism.hpp) | Profile angular travel with optional absolute calibration. |
 | | [`mechanisms/ProfiledLinearMechanism.hpp`](include/chargerlib/mechanisms/ProfiledLinearMechanism.hpp) | Profile linear travel in meters. |
 | | [`mechanisms/TurretMechanism.hpp`](include/chargerlib/mechanisms/TurretMechanism.hpp) | Resolve wrapped headings within travel limits. |
+| | [`mechanisms/DoubleJointedArm.hpp`](include/chargerlib/mechanisms/DoubleJointedArm.hpp) | Solve either elbow branch and build a 3D joint chain. |
+| | [`mechanisms/DifferentialMechanism.hpp`](include/chargerlib/mechanisms/DifferentialMechanism.hpp) | Control limited tilt and twist with two shafts. |
+| **Control & math** | [`core/LqrController.hpp`](include/chargerlib/core/LqrController.hpp) | Design velocity or position/velocity feedback with voltage limits. |
+| | [`core/ShootOnTheMove.hpp`](include/chargerlib/core/ShootOnTheMove.hpp) | Predict release and solve field-relative lead from a flight-time curve. |
 | **Vision & Swerve** | [`core/VisionIO.hpp`](include/chargerlib/core/VisionIO.hpp) | Read Limelight frames or inject test estimates. |
 | | [`core/VisionPoseFilter.hpp`](include/chargerlib/core/VisionPoseFilter.hpp) | Gate each camera's estimates before fusion. |
 | | [`core/LimelightVisionIOSim.hpp`](include/chargerlib/core/LimelightVisionIOSim.hpp) | Generate delayed frames from field tags. |
 | | [`core/SwerveInputStream.hpp`](include/chargerlib/core/SwerveInputStream.hpp) | Shape field-relative drive inputs and heading assist. |
 | | [`swerve/SwerveDiagnostics.hpp`](include/chargerlib/swerve/SwerveDiagnostics.hpp) | Detect wheel slip and horizontal impacts. Pass each result to `SwerveDiagnosticsLogger::Log`. |
+| | [`swerve/TiltScaledOdometry.hpp`](include/chargerlib/swerve/TiltScaledOdometry.hpp) | Project signed wheel deltas onto the horizontal plane. |
+
+## Two-axis mechanisms and math
+
+- Zero both output shafts before enabling. Set `AxisControl` travel, volts/turn and tolerance per axis.
+  Both mechanisms use proportional voltage (no gravity compensation or braking-distance model).
+  Run `Periodic()` even when disabled. A disconnect always stops both; thermal protection is opt-in
+  per `MotorConfig`. Reissue after recovery. Check `Active` and `Fault` before interpreting logged goals.
+- Arm targets are (reach, height) in meters. Elbow is relative to shoulder; elbow-up is negative bend.
+  Use `Robot3DPoseLogger::ComputeChain(arm.Chain(angles))` for shoulder, elbow and tip in X/Z.
+- Differential ratios are signed shaft turns per mixer turn, not rotor gearing. Use `SetGoal({tilt, twist})`;
+  both axes clamp independently. Output saturation scales both voltages together.
+- For `LqrController::Velocity` or `Position`, use consistent turns or meters, seconds and volts;
+  Q/R arguments are tolerances, not squared costs. Pass both states for position feedback.
+- `ShootOnTheMove::Solve` uses field velocities and acceleration up to release only. Reject solutions
+  with `converged == false`. For odometry, use one accumulator per module; after reset or invalid data,
+  reseed the pose estimator with the next valid cumulative readings.
 
 ## Integration checks
+
+- Feed [`SystemCoreGyroIO`](include/chargerlib/core/SystemCoreGyroIO.hpp) with the native mount;
+  call `gyro.Feed(inputs)` before `telemetry.Update(inputs)`. Desktop reports disconnected.
+- [`DutyCycleAbsoluteEncoderIO`](include/chargerlib/core/DutyCycleAbsoluteEncoderIO.hpp) accepts DIO,
+  raw zero turns, inversion and minimum frequency. Sample faster than half a turn per cycle.
+- Set `MotorConfig::openLoopRampPeriod` and `closedLoopRampPeriod` in seconds from zero to
+  full output (zero disables). Simulation uses 12 V full scale; disable bypasses both ramps.
+- [`RadioStatusPoller`](include/chargerlib/core/RadioStatusPoller.hpp): call `Start()` once, then set
+  `inputs.radio = radio.Latest()` each loop. Default `http://10.TE.AM.1/status`; override with
+  numeric IPv4 and optional port (e.g. `http://10.71.74.1:8081/status`). Use bounded callbacks.
+- [`CanBusMonitor`](include/chargerlib/core/CanBusMonitor.hpp): `inputs.canBuses[0..4]` overrides
+  native samples; use utilization ratios, bits/s and frames/s. Native FD defaults false (unknown),
+  missing rates are -1. Radio and CAN scalars appear under `/ChargerLib/System`.
+- [`BatteryHealthMonitor`](include/chargerlib/core/BatteryHealthMonitor.hpp) uses PD total current or
+  `inputs.totalCurrent` and controller voltage. `/ChargerLib/Power` estimates include wiring losses;
+  -1 means unknown. Restart telemetry after changing packs.
+- Run [`LogHealthMonitor`](include/chargerlib/core/LogHealthMonitor.hpp) off-loop on the expected USB
+  directory. Call `name = monitor.Update(name, true, matchLabel)` on an exclusively owned pre-sync
+  log. Leave rename disabled for active DataLogManager files; follow its filename changes externally.
 
 - Keep borrowed IO, sensors and log sinks alive longer than their mechanisms.
 - Use output turns and turns per second. Set motor turns per output turn in `MotorConfig` once.

@@ -153,7 +153,13 @@ void SimMotorController::Step(wpi::units::second_t dt) {
                 dt, available);
             break;
     }
-    const auto applied = mode == Mode::Disabled ? wpi::units::volt_t{} : LimitVoltage(direction * requested, available);
+    auto output = direction * requested;
+    const auto ramp = mode == Mode::Voltage ? config.openLoopRampPeriod : config.closedLoopRampPeriod;
+    if (mode != Mode::Disabled && ramp.value() > 0 && std::isfinite(output.value())) {
+        const auto step = wpi::units::volt_t{12.0 * dt.value() / ramp.value()};
+        output = std::clamp(output, inputs.appliedVoltage - step, inputs.appliedVoltage + step);
+    }
+    const auto applied = mode == Mode::Disabled ? wpi::units::volt_t{} : LimitVoltage(output, available);
     const auto stator = motor.Current(inputs.velocity * (config.inverted ? -config.gearRatio : config.gearRatio), applied);
     Advance(applied, dt, mode == Mode::Disabled && !config.brakeMode);
     inputs.appliedVoltage = applied;

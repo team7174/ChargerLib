@@ -6,6 +6,9 @@
 #include <optional>
 #include <string_view>
 #include "chargerlib/core/GyroIO.hpp"
+#include "chargerlib/core/CanBusMonitor.hpp"
+#include "chargerlib/core/RadioStatusPoller.hpp"
+#include "wpi/units/current.hpp"
 
 #include "chargerlib/core/BuildInfo.hpp"
 #include "wpi/datalog/DataLog.hpp"
@@ -46,6 +49,9 @@ public:
         std::optional<GyroInputs> imu{};
         std::string_view networkStatus{};
         std::optional<double> canFramesPerSecond{};
+        CanBusMonitor::Overrides canBuses{};
+        std::optional<wpi::units::ampere_t> totalCurrent{};
+        std::optional<RadioStatus> radio{};
     };
     /// Include fresh host data in this cycle of diagnostics.
     void Update(const SystemInputs& system);
