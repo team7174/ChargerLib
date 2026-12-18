@@ -13,18 +13,24 @@
 
 namespace chargerlib::ctre {
 
+/// CANcoder magnet offset and direction settings.
 struct CANcoderConfig {
     wpi::units::turn_t magnetOffset{};  // Phoenix magnet offset, added by the sensor.
     bool inverted = false;
 };
 
+/// Absolute feedback from a CTRE CANcoder or CANcoder-powered WCP ThroughBore.
 class CANcoderIO final : public AbsoluteEncoderIO {
 public:
+    /// Configure the selected encoder on its CAN bus.
     CANcoderIO(int deviceId, ::ctre::phoenix6::CANBus bus, CANcoderConfig config = {})
         : CANcoderIO{BuildConfiguration(config), deviceId, bus} {}
+    /// Keep a single owner; copying is disabled.
     CANcoderIO(const CANcoderIO&) = delete;
+    /// Keep a single owner; copying is disabled.
     CANcoderIO& operator=(const CANcoderIO&) = delete;
 
+    /// Translate the encoder zero and direction into Phoenix magnet settings.
     static ::ctre::phoenix6::configs::MagnetSensorConfigs BuildConfiguration(const CANcoderConfig& config) {
         const double offset = config.magnetOffset.value();
         if (!std::isfinite(offset) || std::abs(offset) > 1.0) {
@@ -39,6 +45,7 @@ public:
         return result;
     }
 
+    /// Fill the sensor snapshot; check connected before using the readings.
     void UpdateInputs(AbsoluteEncoderInputs& out) const override {
         using ::ctre::phoenix6::BaseStatusSignal;
         out = sample.Poll(configured, [&] {

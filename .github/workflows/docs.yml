@@ -1,0 +1,54 @@
+name: ChargerLib API docs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Doxygen
+        run: sudo apt-get update && sudo apt-get install -y doxygen
+      - name: Add optional Doxygen Awesome theme
+        run: |
+          url=https://raw.githubusercontent.com/jothepro/doxygen-awesome-css/v2.3.4/doxygen-awesome.css
+          if curl -fsSL --max-time 20 "$url" -o doxygen-awesome.css && test -s doxygen-awesome.css; then
+            printf '\nHTML_EXTRA_STYLESHEET = doxygen-awesome.css\n' >> Doxyfile
+          else
+            echo 'Theme unavailable; using the default Doxygen stylesheet.'
+          fi
+      - name: Generate API reference
+        run: |
+          mkdir -p build
+          doxygen Doxyfile
+          test -s build/docs/html/index.html
+          # Preserve README-relative header links on the generated main page.
+          mkdir -p build/docs/html/include
+          cp -R include/chargerlib build/docs/html/include/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/docs/html
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

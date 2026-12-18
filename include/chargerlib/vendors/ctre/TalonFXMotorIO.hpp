@@ -20,8 +20,10 @@
 namespace chargerlib::ctre {
 
 namespace detail {
+/// Latches failed control requests until the next health check.
 class ControlHealth {
 public:
+    /// On failure disable immediately and rate-limit reporting to once per second.
     void Record(bool ok, auto disable, auto report, std::chrono::steady_clock::time_point now) {
         if (ok) return;
         failed = true;
@@ -32,7 +34,9 @@ public:
         }
     }
     // Force at least one disconnected cycle so mechanisms discard the command.
+    /// Return and clear the failure so feedback can flag a disconnected cycle.
     bool ConsumeFailure() { return std::exchange(failed, false); }
+    /// Inspect the failure without clearing it.
     bool Failed() const { return failed; }
 private:
     bool failed = false;
@@ -40,15 +44,18 @@ private:
 };
 }  // namespace detail
 
+/// Phoenix group controller for Talon FX and FXS in mechanism units.
 template<class Hardware, class TalonConfig>
 class BasicTalonMotorIO final : public MotorIO {
     using Arrangement = ::ctre::phoenix6::signals::MotorArrangementValue;
 public:
+    /// Use distinct CAN IDs on one bus and specify the actual motor arrangement for FXS.
     BasicTalonMotorIO(int deviceId, ::ctre::phoenix6::CANBus bus, MotorConfig config,
                       std::vector<MotorFollower> group = {}, Arrangement arrangement = Arrangement::Disabled)
         : BasicTalonMotorIO{BuildConfiguration(config, arrangement), deviceId, bus,
                             config, group} {}
 
+    /// Map output gearing, current limits and gains into Phoenix configuration.
     static TalonConfig BuildConfiguration(const MotorConfig& config, Arrangement arrangement = Arrangement::Disabled) {
         using namespace ::ctre::phoenix6::signals;
         config.Validate();
@@ -86,6 +93,7 @@ public:
         return result;
     }
 
+    /// Read leader feedback and group supply amps; stale members invalidate the group.
     void UpdateInputs(MotorInputs& out) const override {
         using ::ctre::phoenix6::BaseStatusSignal;
         const auto status = BaseStatusSignal::RefreshAll(false, position, velocity, voltage, current, temperature);
@@ -108,6 +116,7 @@ public:
         }
     }
 
+    /// Request live position and velocity gains where supported, without persisting to flash.
     void UpdateGains(const PositionGains& p, const VelocityGains& v) override {
         try {
             if (!settings.ReplaceGains(p, v) || !configured) return;
@@ -118,6 +127,7 @@ public:
         } catch (...) { Disable(); throw; }
     }
 
+    /// Request a finite open-loop voltage in volts.
     void SetVoltage(wpi::units::volt_t voltageTarget) override {
         RequireFinite(voltageTarget.value());
         if (configured) {
@@ -125,6 +135,7 @@ public:
         }
     }
 
+    /// Request a finite position in output turns.
     void SetPosition(wpi::units::turn_t target) override {
         RequireFinite(target.value());
         if (configured) {
@@ -132,6 +143,7 @@ public:
         }
     }
 
+    /// Request a finite output speed in turns/s.
     void SetVelocity(wpi::units::turns_per_second_t target) override {
         RequireFinite(target.value());
         if (configured) {
@@ -139,7 +151,9 @@ public:
         }
     }
 
+    /// Cancel active motor output.
     void Disable() override { motor.Disable(); }
+    /// Check for an unconsumed control failure.
     bool HasControlFailure() const { return health.Failed(); }
 
 private:
@@ -192,6 +206,7 @@ private:
     mutable detail::ControlHealth health;
 };
 
+/// Talon FX group using integrated motor feedback.
 using TalonFXMotorIO = BasicTalonMotorIO<::ctre::phoenix6::hardware::TalonFX,
                                        ::ctre::phoenix6::configs::TalonFXConfiguration>;
 }  // namespace chargerlib::ctre

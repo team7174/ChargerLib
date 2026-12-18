@@ -14,27 +14,36 @@
 
 namespace chargerlib {
 
+/// Recorded roller control mode.
 enum class RollerMode : std::uint8_t { Disabled = 0, Voltage = 1, Velocity = 2 };
+/// Recorded control mode for pivot and linear profiles.
 enum class ProfiledMode : std::uint8_t { Disabled = 0, Voltage = 1, ProfiledPosition = 2 };
 
+/// Reference speed and acceleration limits in turns/s and turns/s squared.
 struct ProfileConstraints {
     wpi::units::turns_per_second_t maxVelocity{};
     wpi::units::turns_per_second_squared_t maxAcceleration{};
+    /// Require finite positive angular limits.
     void Validate() const;
 };
 
+/// Reference speed and acceleration limits in m/s and m/s squared.
 struct LinearProfileConstraints {
     wpi::units::meters_per_second_t maxVelocity{};
     wpi::units::meters_per_second_squared_t maxAcceleration{};
+    /// Require finite positive linear limits.
     void Validate() const;
 };
 
+/// Roller logging root and output speed tolerance.
 struct RollerConfig {
     std::string telemetryRoot;
     wpi::units::turns_per_second_t velocityTolerance{};
+    /// Check roller configuration before use.
     void Validate() const;
 };
 
+/// Pivot travel in turns, profile limits and calibration tolerances. Apply absolute zero once.
 struct PivotConfig {
     std::string telemetryRoot;
     wpi::units::turn_t minPosition{}, maxPosition{};
@@ -42,17 +51,21 @@ struct PivotConfig {
     wpi::units::turn_t positionTolerance{}, absoluteZeroOffset{};
     wpi::units::turn_t continuityTolerance{0.025}; // Relative step allowance beyond velocity-based travel.
     wpi::units::turn_t absoluteTolerance{0.005}; // Sensor disagreement beyond one sample of skew.
+    /// Check travel bounds, constraints and calibration settings.
     void Validate() const;
 };
 
+/// Linear travel and distance per output turn in meters. Establish zero separately.
 struct LinearConfig {
     std::string telemetryRoot;
     wpi::units::meter_t minPosition{}, maxPosition{}, metersPerTurn{};
     LinearProfileConstraints constraints;
     wpi::units::meter_t positionTolerance{};
+    /// Check travel bounds, conversion and profile constraints.
     void Validate() const;
 };
 
+/// Roller request, speed status and piece detection for telemetry.
 struct RollerState {
     RollerMode mode = RollerMode::Disabled;
     wpi::units::volt_t targetVoltage{};
@@ -61,6 +74,7 @@ struct RollerState {
     bool gamePieceDetected = false;
 };
 
+/// Angular goal, reference and measured position in turns with tracking status.
 struct PivotState {
     wpi::units::turn_t goalPosition{}, setpointPosition{};
     wpi::units::turns_per_second_t setpointVelocity{};
@@ -69,6 +83,7 @@ struct PivotState {
     ProfiledMode activeMode = ProfiledMode::Disabled;
 };
 
+/// Linear goal, reference and measured position in meters with tracking status.
 struct LinearState {
     wpi::units::meter_t goalPosition{}, setpointPosition{};
     wpi::units::meters_per_second_t setpointVelocity{};
@@ -78,9 +93,12 @@ struct LinearState {
 };
 
 namespace detail {
+/// Shared fixed-width serialization for angular and linear profile snapshots.
 template <typename State>
 struct ProfiledStateCodec {
+    /// Return the packed byte count, excluding native padding.
     static constexpr size_t GetSize() { return 34; }
+    /// Encode in schema order into at least GetSize() writable bytes.
     static void Pack(std::span<std::uint8_t> data, const State& state) {
         wpi::util::PackStruct(data.subspan<0, 8>(), state.goalPosition.value());
         wpi::util::PackStruct(data.subspan<8, 8>(), state.setpointPosition.value());
@@ -89,6 +107,7 @@ struct ProfiledStateCodec {
         wpi::util::PackStruct(data.subspan<32, 1>(), state.atGoal);
         wpi::util::PackStruct(data.subspan<33, 1>(), static_cast<std::uint8_t>(state.activeMode));
     }
+    /// Decode one record from at least GetSize() bytes in schema order.
     static State Unpack(std::span<const std::uint8_t> data) {
         using Position = decltype(State::goalPosition);
         using Velocity = decltype(State::setpointVelocity);
@@ -103,13 +122,18 @@ struct ProfiledStateCodec {
 }  // namespace detail
 }  // namespace chargerlib
 
+/// WPILib wire codec for RollerState.
 template <>
 struct wpi::util::Struct<chargerlib::RollerState> {
+    /// Return the stable wire name used to match recorded data.
     static constexpr std::string_view GetTypeName() { return "ChargerLibRollerState"; }
+    /// Return the packed byte count, excluding native padding.
     static constexpr size_t GetSize() { return 19; }
+    /// Describe serialized fields in wire order.
     static constexpr std::string_view GetSchema() {
         return "uint8 mode;double targetVolts;double targetVelocityTurnsPerSecond;bool atTarget;bool gamePieceDetected";
     }
+    /// Encode in schema order into at least GetSize() writable bytes.
     static void Pack(std::span<std::uint8_t> data, const chargerlib::RollerState& state) {
         wpi::util::PackStruct(data.subspan<0, 1>(), static_cast<std::uint8_t>(state.mode));
         wpi::util::PackStruct(data.subspan<1, 8>(), state.targetVoltage.value());
@@ -117,6 +141,7 @@ struct wpi::util::Struct<chargerlib::RollerState> {
         wpi::util::PackStruct(data.subspan<17, 1>(), state.atTarget);
         wpi::util::PackStruct(data.subspan<18, 1>(), state.gamePieceDetected);
     }
+    /// Decode one record from at least GetSize() bytes in schema order.
     static chargerlib::RollerState Unpack(std::span<const std::uint8_t> data) {
         return {static_cast<chargerlib::RollerMode>(wpi::util::UnpackStruct<std::uint8_t>(data.subspan<0, 1>())),
                 wpi::units::volt_t{wpi::util::UnpackStruct<double>(data.subspan<1, 8>())},
@@ -126,18 +151,24 @@ struct wpi::util::Struct<chargerlib::RollerState> {
     }
 };
 
+/// WPILib wire codec for PivotState.
 template <>
 struct wpi::util::Struct<chargerlib::PivotState> : chargerlib::detail::ProfiledStateCodec<chargerlib::PivotState> {
+    /// Return the stable wire name used to match recorded data.
     static constexpr std::string_view GetTypeName() { return "ChargerLibPivotState"; }
+    /// Describe serialized fields in wire order.
     static constexpr std::string_view GetSchema() {
         return "double goalPositionTurns;double setpointPositionTurns;double setpointVelocityTurnsPerSecond;"
                "double measuredPositionTurns;bool atGoal;uint8 activeMode";
     }
 };
 
+/// WPILib wire codec for LinearState.
 template <>
 struct wpi::util::Struct<chargerlib::LinearState> : chargerlib::detail::ProfiledStateCodec<chargerlib::LinearState> {
+    /// Return the stable wire name used to match recorded data.
     static constexpr std::string_view GetTypeName() { return "ChargerLibLinearState"; }
+    /// Describe serialized fields in wire order.
     static constexpr std::string_view GetSchema() {
         return "double goalPositionMeters;double setpointPositionMeters;double setpointVelocityMetersPerSecond;"
                "double measuredPositionMeters;bool atGoal;uint8 activeMode";

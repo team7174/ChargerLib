@@ -14,23 +14,37 @@ namespace chargerlib {
 
 // IO and ligament are borrowed. The encoder establishes and checks the software
 // frame; commands submitted before calibration are never replayed.
+/// Profiles a pivot with optional absolute calibration. Reissue goals after calibration loss.
 class ProfiledPivotMechanism {
 public:
+    /// Use default telemetry; borrowed hardware and visualization must outlive the mechanism.
     ProfiledPivotMechanism(MotorIO& motor, PivotConfig config, AbsoluteEncoderIO* encoder = nullptr,
                           wpi::MechanismLigament2d* ligament = nullptr);
+    /// Use explicit log and NT sinks that outlive this mechanism.
     ProfiledPivotMechanism(MotorIO& motor, PivotConfig config, wpi::log::DataLog& log,
                           wpi::nt::NetworkTableInstance instance, AbsoluteEncoderIO* encoder = nullptr,
                           wpi::MechanismLigament2d* ligament = nullptr);
+    /// Keep a single owner; copying is disabled.
     ProfiledPivotMechanism(const ProfiledPivotMechanism&) = delete;
+    /// Keep a single owner; copying is disabled.
     ProfiledPivotMechanism& operator=(const ProfiledPivotMechanism&) = delete;
 
+    /// Request a clamped goal in turns with optional constraints for this move.
     void SetGoal(wpi::units::turn_t goal, std::optional<ProfileConstraints> constraints = std::nullopt);
+    /// Request a finite open-loop voltage in volts.
     void SetVoltage(wpi::units::volt_t voltage);
+    /// Discard the request and disable output immediately on interruption.
     void Stop();
+    /// Pass positive elapsed seconds each cycle, including while disabled to discard requests.
+    /// Angular limits constrain the reference, not the physical stopping distance.
     void Periodic(wpi::units::second_t dt);
+    /// Check measured tracking within the supplied tolerance in turns.
     bool AtGoal(wpi::units::turn_t tolerance) const;
+    /// Check whether the motor frame is calibrated before requesting motion.
     bool IsCalibrated() const { return offset.has_value(); }
+    /// Borrow the latest motor sample in the raw output frame; check connected first.
     const MotorInputs& GetInputs() const { return inputs; }
+    /// Borrow the mechanism state from the latest periodic update.
     const PivotState& GetState() const { return state; }
 
 private:

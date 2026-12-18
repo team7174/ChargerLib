@@ -6,12 +6,17 @@
 #include "wpi/util/struct/Struct.hpp"
 
 namespace chargerlib {
+/// Reads typed WPILOG records without recreating scheduler timing.
 class LogReplayReader {
 public:
+    /// Copy log bytes so the source span may expire.
     explicit LogReplayReader(std::span<const std::uint8_t> bytes);
+    /// Open a recorded log by file name.
     explicit LogReplayReader(std::string_view filename);
 
     // Preserve file order and raw log timestamps, including repeated timestamps.
+    /// Visit exact path and type matches in file order as (nanoseconds, snapshot). Return the
+    /// count; wrong record sizes throw.
     template<class T, class Visitor, class... Info>
         requires wpi::util::StructSerializable<T, Info...>
     std::size_t ForEach(std::string_view path, Visitor&& visit, const Info&... info) const {

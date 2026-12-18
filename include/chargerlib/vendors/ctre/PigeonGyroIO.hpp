@@ -12,12 +12,17 @@
 
 namespace chargerlib::ctre {
 
+/// Pigeon orientation adapter with freshness checks.
 class PigeonGyroIO final : public GyroIO {
 public:
+    /// Select the Pigeon device ID and CAN bus.
     PigeonGyroIO(int deviceId, ::ctre::phoenix6::CANBus bus) : pigeon{deviceId, bus} {}
+    /// Keep a single owner; copying is disabled.
     PigeonGyroIO(const PigeonGyroIO&) = delete;
+    /// Keep a single owner; copying is disabled.
     PigeonGyroIO& operator=(const PigeonGyroIO&) = delete;
 
+    /// Fill the sensor snapshot; check connected before using the readings.
     void UpdateInputs(GyroInputs& out) const override {
         using ::ctre::phoenix6::BaseStatusSignal;
         out = sample.Poll(true, [&] {
@@ -28,6 +33,7 @@ public:
         }, [&] { return GyroInputs{yaw.GetValue(), pitch.GetValue(), roll.GetValue(), yawRate.GetValue()}; });
     }
 
+    /// Set the yaw reference in turns.
     void ResetYaw(wpi::units::turn_t target) override {
         if (!std::isfinite(wpi::units::degree_t{target}.value())) {
             throw std::invalid_argument{"Pigeon yaw must be finite"};

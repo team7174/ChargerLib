@@ -17,6 +17,8 @@
 namespace chargerlib {
 
 // Position and velocity are measured at the mechanism output shaft.
+/// Leader output turns, turns/s, voltage and temperature with group supply amps. Check connected
+/// first.
 struct MotorInputs {
     wpi::units::turn_t position{};
     wpi::units::turns_per_second_t velocity{};
@@ -26,26 +28,31 @@ struct MotorInputs {
     bool connected = false;
 };
 
+/// Voltage feedforward terms referenced to output motion.
 struct MotorFeedforwardGains {
     wpi::units::volt_t kS{};
     decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_t{}) kV{};
     decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_squared_t{}) kA{};
 };
 
+/// Voltage PID gains for output position error in turns.
 struct PositionGains : MotorFeedforwardGains {
     decltype(wpi::units::volt_t{} / wpi::units::turn_t{}) kP{2.0};
     decltype(wpi::units::volt_t{} / (wpi::units::turn_t{} * wpi::units::second_t{})) kI{};
     decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_t{}) kD{};
 };
 
+/// Voltage PID gains for output speed error in turns/s.
 struct VelocityGains : MotorFeedforwardGains {
     decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_t{}) kP{0.2};
     decltype(wpi::units::volt_t{} / wpi::units::turn_t{}) kI{};
     decltype(wpi::units::volt_t{} / wpi::units::turns_per_second_squared_t{}) kD{};
 };
 
+/// Follower CAN ID and direction relative to its leader.
 struct MotorFollower { int deviceId; bool opposed = false; };
 
+/// Reject duplicate or out-of-range IDs on the shared bus.
 inline void ValidateFollowers(int leader, const std::vector<MotorFollower>& group, int maxId) {
     std::set<int> ids{leader};
     for (auto f : group) {
@@ -54,6 +61,7 @@ inline void ValidateFollowers(int leader, const std::vector<MotorFollower>& grou
     }
 }
 
+/// Motor turns per output turn, polarity, neutral mode, per-device limits and gains.
 struct MotorConfig {
     double gearRatio = 1.0;  // Motor turns per mechanism turn.
     bool inverted = false;
@@ -63,6 +71,7 @@ struct MotorConfig {
     PositionGains position;
     VelocityGains velocity;
 
+    /// Validate both gain sets before replacing them; return false if unchanged.
     bool ReplaceGains(const PositionGains& p, const VelocityGains& v) {
         auto next = *this;
         next.position = p;
@@ -78,6 +87,7 @@ struct MotorConfig {
         return true;
     }
 
+    /// Reject invalid gearing, current limits or nonfinite gains.
     void Validate() const {
         const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
         const auto validGains = [](const auto& g) {
@@ -91,28 +101,41 @@ struct MotorConfig {
     }
 };
 
+/// Controls one motor group in output units. Reject nonfinite requests and stop on interruption.
 class MotorIO {
 public:
+    /// Request live position and velocity gains where supported, without persisting to flash.
     virtual void UpdateGains(const PositionGains&, const VelocityGains&) {}
+    /// Allow destruction through the IO interface.
     virtual ~MotorIO() = default;
+    /// Read group feedback; do not control from a disconnected snapshot.
     virtual void UpdateInputs(MotorInputs& out) const = 0;
+    /// Request a finite open-loop voltage in volts.
     virtual void SetVoltage(wpi::units::volt_t voltage) = 0;
+    /// Request a finite position in output turns.
     virtual void SetPosition(wpi::units::turn_t target) = 0;
+    /// Request a finite output speed in turns/s.
     virtual void SetVelocity(wpi::units::turns_per_second_t target) = 0;
+    /// Cancel active motor output.
     virtual void Disable() = 0;
 };
 
 }  // namespace chargerlib
 
+/// WPILib wire codec for MotorInputs.
 template <>
 struct wpi::util::Struct<chargerlib::MotorInputs> {
+    /// Return the stable wire name used to match recorded data.
     static constexpr std::string_view GetTypeName() { return "ChargerLibMotorInputsV2"; }
+    /// Return the packed byte count, excluding native padding.
     static constexpr size_t GetSize() { return 40 + wpi::util::Struct<bool>::GetSize(); }
+    /// Describe serialized fields in wire order.
     static constexpr std::string_view GetSchema() {
         return "double positionTurns;double velocityTurnsPerSecond;double appliedVolts;double currentAmps;"
                "double temperatureCelsius;bool connected";
     }
 
+    /// Encode in schema order into at least GetSize() writable bytes.
     static void Pack(std::span<uint8_t> data, const chargerlib::MotorInputs& value) {
         wpi::util::PackStruct(data.subspan(0, 8), value.position.value());
         wpi::util::PackStruct(data.subspan(8, 8), value.velocity.value());
@@ -122,6 +145,7 @@ struct wpi::util::Struct<chargerlib::MotorInputs> {
         wpi::util::PackStruct(data.subspan(40, 1), value.connected);
     }
 
+    /// Decode one record from at least GetSize() bytes in schema order.
     static chargerlib::MotorInputs Unpack(std::span<const uint8_t> data) {
         return {
             wpi::units::turn_t{wpi::util::UnpackStruct<double>(data.subspan(0, 8))},

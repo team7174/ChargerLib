@@ -34,10 +34,12 @@ inline constexpr double kNominalVolts = 12.0;
 inline constexpr int kSignalPeriodMs = 20;
 inline constexpr auto kStaleAfter = std::chrono::milliseconds{5 * kSignalPeriodMs};
 
+/// PID and feedforward coefficients in native SPARK units.
 struct NativeGains {
     double p, i, d, s, v, a;
 };
 
+/// Translated SPARK configuration for one motor.
 struct Settings {
     double ratio;
     bool inverted, brake;
@@ -45,6 +47,7 @@ struct Settings {
     NativeGains position, velocity;
 };
 
+/// Reject nonfinite values before sending controller requests.
 inline double Checked(double value) {
     if (!std::isfinite(value)) {
         throw std::invalid_argument{"SPARK native values must be finite"};
@@ -52,6 +55,7 @@ inline double Checked(double value) {
     return value;
 }
 
+/// Convert voltage-based output gains to SPARK controller units.
 template <typename Gains>
 NativeGains MapGains(const Gains& gains, double errorScale, double ratio) {
     // SPARK PID uses duty cycle and milliseconds; MotorIO uses volts and seconds.
@@ -64,6 +68,7 @@ NativeGains MapGains(const Gains& gains, double errorScale, double ratio) {
             Checked(gains.kA.value() / (60.0 * ratio))};
 }
 
+/// Validate settings and round the motor current limit down to whole amps.
 inline Settings BuildConfiguration(const MotorConfig& config) {
     config.Validate();
     const double amps = config.statorCurrentLimit.value();
@@ -77,6 +82,7 @@ inline Settings BuildConfiguration(const MotorConfig& config) {
             MapGains(config.velocity, rpmScale, config.gearRatio)};
 }
 
+/// Apply feedback, slot gains and signal settings to the vendor configuration.
 template <typename Config>
 void PopulateConfig(Config& dst, const Settings& settings) {
     using ::rev::spark::ClosedLoopSlot;
@@ -105,22 +111,28 @@ void PopulateConfig(Config& dst, const Settings& settings) {
         .MotorTemperaturePeriodMs(kSignalPeriodMs);
 }
 
+/// Convert output turns to rotor turns using the motor ratio.
 inline double RotorTurns(wpi::units::turn_t target, double ratio) {
     return Checked(Checked(target.value()) * ratio);
 }
 
+/// Convert output turns/s to rotor revolutions per minute.
 inline double RotorRPM(wpi::units::turns_per_second_t target, double ratio) {
     return Checked(Checked(target.value()) * (60.0 * ratio));
 }
 
+/// Six controller signals sampled for a single feedback update.
 struct Sample {
     ::rev::util::Signal<double> turns, rpm, duty, busVolts, outputAmps, tempC;
 };
 
+/// Tracks individual signal progress against a steady clock.
 class Freshness {
 public:
+    /// Monotonic polling time for signal age checks.
     using Time = std::chrono::steady_clock::time_point;
 
+    /// Require all channels to advance after baseline and stay fresh.
     bool Accept(const Sample& sample, Time now) {
         const std::array signals{&sample.turns, &sample.rpm, &sample.duty, &sample.busVolts,
                                  &sample.outputAmps, &sample.tempC};
@@ -160,11 +172,13 @@ private:
     std::optional<Time> lastPoll;
 };
 
+/// Estimate supply amps from duty and output current without regenerative charging.
 inline wpi::units::ampere_t EstimateSupply(double outputAmps, double duty) {
     // Ideal input current estimate; ignores losses and does not model regeneration.
     return wpi::units::ampere_t{std::abs(outputAmps * duty)};
 }
 
+/// Update the cache only from valid fresh signals; mark stale output disconnected.
 inline MotorInputs UpdateSnapshot(MotorInputs& cache, Freshness& freshness, const Sample& sample,
                                   double ratio, Freshness::Time now) {
     if (freshness.Accept(sample, now)) {
@@ -187,6 +201,7 @@ inline MotorInputs UpdateSnapshot(MotorInputs& cache, Freshness& freshness, cons
     return out;
 }
 
+/// Brushless SPARK group with motor-side current limiting, not a supply cap.
 template <typename Spark, typename Config>
 class SparkMotorIO final : public MotorIO {
     using ControlType = ::rev::spark::SparkLowLevel::ControlType;
@@ -195,6 +210,7 @@ class SparkMotorIO final : public MotorIO {
 
 public:
     // supplyCurrentLimit is validated but not enforced by SPARK hardware.
+    /// Use distinct IDs on one CAN bus; startup configuration is persisted.
     explicit SparkMotorIO(wpi::CANPort port, int deviceId, MotorConfig config,
                           std::vector<MotorFollower> group = {})
         : ratio{config.gearRatio}, settingsCache{config} {
@@ -209,8 +225,10 @@ public:
         }
     }
 
+    /// Borrow the controller encoder only while the SPARK adapter lives.
     ::rev::spark::SparkAbsoluteEncoder& GetAbsoluteEncoder() { return motor.value().GetAbsoluteEncoder(); }
 
+    /// Request live position and velocity gains where supported, without persisting to flash.
     void UpdateGains(const PositionGains& p, const VelocityGains& v) override {
         try {
             auto next = settingsCache;
@@ -226,11 +244,16 @@ public:
         } catch (...) { Disable(); throw; }
     }
 
+    /// Keep a single owner; copying is disabled.
     SparkMotorIO(const SparkMotorIO&) = delete;
+    /// Keep a single owner; copying is disabled.
     SparkMotorIO& operator=(const SparkMotorIO&) = delete;
+    /// Keep a single owner; moving is disabled.
     SparkMotorIO(SparkMotorIO&&) = delete;
+    /// Keep a single owner; moving is disabled.
     SparkMotorIO& operator=(SparkMotorIO&&) = delete;
 
+    /// Read leader feedback and estimated group supply amps; check connected before use.
     void UpdateInputs(MotorInputs& out) const override {
         if (!configured) {
             out = cache;
@@ -249,18 +272,22 @@ public:
         }
     }
 
+    /// Request a finite open-loop voltage in volts.
     void SetVoltage(wpi::units::volt_t voltage) override {
         Send([&] { return Checked(voltage.value()); }, ControlType::kVoltage, ClosedLoopSlot::kSlot0);
     }
 
+    /// Request a finite position in output turns.
     void SetPosition(wpi::units::turn_t target) override {
         Send([&] { return RotorTurns(target, ratio); }, ControlType::kPosition, ClosedLoopSlot::kSlot0);
     }
 
+    /// Request a finite output speed in turns/s.
     void SetVelocity(wpi::units::turns_per_second_t target) override {
         Send([&] { return RotorRPM(target, ratio); }, ControlType::kVelocity, ClosedLoopSlot::kSlot1);
     }
 
+    /// Cancel active motor output.
     void Disable() override {
         if (motor) {
             motor->Disable();
@@ -332,7 +359,9 @@ private:
 
 }  // namespace detail
 
+/// Brushless SPARK Flex controller group.
 using SparkFlexMotorIO = detail::SparkMotorIO<::rev::spark::SparkFlex, ::rev::spark::SparkFlexConfig>;
+/// Brushless SPARK MAX controller group.
 using SparkMaxMotorIO = detail::SparkMotorIO<::rev::spark::SparkMax, ::rev::spark::SparkMaxConfig>;
 
 }  // namespace chargerlib::rev

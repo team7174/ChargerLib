@@ -12,18 +12,24 @@
 
 namespace chargerlib::ctre {
 
+/// Proximity settings for CANrange detection.
 struct CANrangeConfig {
     wpi::units::meter_t proximityThreshold{0.4};
     wpi::units::meter_t proximityHysteresis{0.01};
 };
 
+/// Reads CANrange distance in meters, detection and signal strength.
 class CANrangeDistanceIO final : public DistanceSensorIO {
 public:
+    /// Configure the selected sensor on its CAN bus.
     CANrangeDistanceIO(int deviceId, ::ctre::phoenix6::CANBus bus, CANrangeConfig config = {})
         : CANrangeDistanceIO{BuildConfiguration(config), deviceId, bus} {}
+    /// Keep a single owner; copying is disabled.
     CANrangeDistanceIO(const CANrangeDistanceIO&) = delete;
+    /// Keep a single owner; copying is disabled.
     CANrangeDistanceIO& operator=(const CANrangeDistanceIO&) = delete;
 
+    /// Convert detection settings to Phoenix proximity parameters.
     static ::ctre::phoenix6::configs::ProximityParamsConfigs BuildConfiguration(const CANrangeConfig& config) {
         const auto valid = [](double value, double max) { return std::isfinite(value) && value >= 0 && value <= max; };
         if (!valid(config.proximityThreshold.value(), 4.0) || !valid(config.proximityHysteresis.value(), 1.0)) {
@@ -35,6 +41,7 @@ public:
         return result;
     }
 
+    /// Fill the sensor snapshot; check connected before using the readings.
     void UpdateInputs(DistanceSensorInputs& out) const override {
         using ::ctre::phoenix6::BaseStatusSignal;
         out = sample.Poll(configured, [&] {

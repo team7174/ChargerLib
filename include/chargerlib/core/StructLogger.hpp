@@ -9,25 +9,30 @@
 #include "wpi/system/DataLogManager.hpp"
 #include "wpi/util/struct/Struct.hpp"
 
+/// Forward one input snapshot to the supplied logger.
 #define LOG_STRUCT_INPUTS(logger, inputs) ((logger).Log((inputs)))
 
 namespace chargerlib {
 
 // Keep the destinations alive through this logger's lifetime. Automatic NT
 // logging can also capture the topic separately from this direct log entry.
+/// Writes one serializable type to DataLog and NetworkTables at the same key.
 template <typename T, typename... Info>
     requires wpi::util::StructSerializable<T, Info...>
 class StructLogger {
 public:
+    /// Use a unique absolute path and initialized default sinks.
     explicit StructLogger(std::string_view path, Info... info)
         : StructLogger{ValidatePath(path), wpi::DataLogManager::GetLog(),
                        wpi::nt::NetworkTableInstance::GetDefault(), info...} {}
 
+    /// Bind an absolute path to injected sinks that outlive this logger.
     StructLogger(std::string_view path, wpi::log::DataLog& log,
                  wpi::nt::NetworkTableInstance instance, Info... info)
         : entry{log, ValidatePath(path), info...},
           publisher{instance.GetStructTopic<T>(path, info...).Publish()} {}
 
+    /// Append and publish the same snapshot.
     void Log(const T& value) {
         entry.Append(value);
         publisher.Set(value);
