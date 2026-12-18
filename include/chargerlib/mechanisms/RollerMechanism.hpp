@@ -1,4 +1,5 @@
 #pragma once
+#include "chargerlib/mechanisms/ThermalGuard.hpp"
 
 #include "chargerlib/core/DigitalSensorIO.hpp"
 #include "chargerlib/core/DistanceSensorIO.hpp"
@@ -33,6 +34,8 @@ public:
     void SetVelocity(wpi::units::turns_per_second_t target);
     /// Discard the request and disable output immediately on interruption.
     void Stop();
+    /// True while the overtemperature warning inhibits output.
+    bool IsThermalTripped() const { return thermal.Tripped(); }
     /// Compare output speed to the requested velocity within a tolerance in turns/s.
     bool AtVelocity(wpi::units::turns_per_second_t tolerance) const;
     /// Report detection by either connected sensor without stopping the motor.
@@ -52,5 +55,6 @@ private:
     RollerState state;
     StructLogger<MotorInputs> motorLog;
     StructLogger<RollerState> stateLog;
+    detail::ThermalGuard thermal;
 };
 }  // namespace chargerlib

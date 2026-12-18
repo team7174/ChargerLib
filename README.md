@@ -7,7 +7,7 @@ Choose hardware or simulation in the robot project and run the same mechanism co
 
 ## Where code belongs
 
-- **Zero vendors:** `src/`, `core/` and `mechanisms/` use only standard C++ and WPILib.
+- **Zero vendors:** `src/`, `core/`, `swerve/` and `mechanisms/` use only standard C++ and WPILib.
 - **Header-only adapters:** `vendors/ctre/` and `vendors/rev/` isolate SDK dependencies.
   Include adapters only where the host constructs hardware, not in shared mechanism headers.
 - **Robot project:** owns IO, commands, bindings and vendordeps. Compile `src/` and add
@@ -20,6 +20,8 @@ Paths below start at `include/chargerlib/`. For example, use `#include "chargerl
 | Category | Header | Use it to |
 | --- | --- | --- |
 | **Core & Telemetry** | [`core/TelemetryManager.hpp`](include/chargerlib/core/TelemetryManager.hpp) | Track loop timing, power, CAN and system health. |
+| | [`core/UnitMetadata.hpp`](include/chargerlib/core/UnitMetadata.hpp) | Pair `Json(unit)` on WPILOG entries with `Publish(topic, unit)` on NT4. |
+| | [`core/LoggedAutoChooser.hpp`](include/chargerlib/core/LoggedAutoChooser.hpp) | Log autonomous names and selection changes; first name is the default. |
 | | [`core/BuildInfo.hpp`](include/chargerlib/core/BuildInfo.hpp) | Identify the build and target in a log. |
 | | [`core/StructLogger.hpp`](include/chargerlib/core/StructLogger.hpp) | Send one typed snapshot to DataLog and NetworkTables. |
 | | [`core/ConnectionAlertMonitor.hpp`](include/chargerlib/core/ConnectionAlertMonitor.hpp) | Raise and clear alerts by device name. |
@@ -55,11 +57,19 @@ Paths below start at `include/chargerlib/`. For example, use `#include "chargerl
 | | [`core/VisionPoseFilter.hpp`](include/chargerlib/core/VisionPoseFilter.hpp) | Gate each camera's estimates before fusion. |
 | | [`core/LimelightVisionIOSim.hpp`](include/chargerlib/core/LimelightVisionIOSim.hpp) | Generate delayed frames from field tags. |
 | | [`core/SwerveInputStream.hpp`](include/chargerlib/core/SwerveInputStream.hpp) | Shape field-relative drive inputs and heading assist. |
+| | [`swerve/SwerveDiagnostics.hpp`](include/chargerlib/swerve/SwerveDiagnostics.hpp) | Detect wheel slip and horizontal impacts. Pass each result to `SwerveDiagnosticsLogger::Log`. |
 
 ## Integration checks
 
 - Keep borrowed IO, sensors and log sinks alive longer than their mechanisms.
 - Use output turns and turns per second. Set motor turns per output turn in `MotorConfig` once.
+- Set `thermalCutoff` on motor IO to protect the reported motor temperature. Custom IO must override
+  `GetMotorConfig()`. After a trip, cool strictly below cutoff minus margin (default 5 °C) and reissue.
+- Set `exponentialProfile` on pivot or linear configs with positive `maxVoltage`, `kV`, `kA` in
+  volts per output velocity/acceleration (turns or meters). Explicit `SetGoal` limits select a trapezoid.
+- Publish `LoggedAutoChooser::Tunable()` from the host. Map `GetSelected()` to a command factory;
+  put a no-motion option first. Keep the chooser alive while published.
+- Use matching robot-frame module order and radians/s. Reset collision history on disable.
 - Check `connected` before using feedback. Call `Periodic` even while disabled and `Stop` on interruption.
 - Step each simulated plant once, then update the shared battery once per loop.
 - Use one pose filter per camera. Capture timestamps already account for latency.
@@ -69,8 +79,8 @@ Paths below start at `include/chargerlib/`. For example, use `#include "chargerl
 From the **2027-TEMPLATE host root** in PowerShell:
 
 ```powershell
-.\gradlew.bat build
-.\gradlew.bat build -I ChargerLib/tests/include-tests.gradle
+.\gradlew.bat build --rerun-tasks --no-build-cache --console=plain
+.\gradlew.bat build -I ChargerLib/tests/include-tests.gradle --console=plain
 ```
 
 The second command adds ChargerLib's Catch2 cases to the host suite. Check Desktop Debug and

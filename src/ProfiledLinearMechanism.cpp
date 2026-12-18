@@ -18,12 +18,14 @@ ProfiledLinearMechanism::ProfiledLinearMechanism(MotorIO& motor, LinearConfig co
         wpi::nt::NetworkTableInstance instance, wpi::MechanismLigament2d* ligament)
     : motor{motor}, config{detail::Validated(std::move(config))}, ligament{ligament},
       limits{this->config.constraints}, motorLog{this->config.telemetryRoot + "/MotorInputs", log, instance},
-      stateLog{this->config.telemetryRoot + "/State", log, instance} {}
+      stateLog{this->config.telemetryRoot + "/State", log, instance},
+      thermal{motor.GetMotorConfig(), this->config.telemetryRoot, log, instance} {}
 
 void ProfiledLinearMechanism::SetGoal(meter_t target, std::optional<LinearProfileConstraints> constraints) {
     detail::RequireFinite(*this, target);
     const auto selected = constraints.value_or(config.constraints);
-    detail::ValidateConstraints(*this, selected);
+    if (constraints || !config.exponentialProfile) detail::ValidateConstraints(*this, selected);
+    useExponential = config.exponentialProfile.has_value() && !constraints;
     limits = selected;
     goal = std::clamp(target, config.minPosition, config.maxPosition);
     command = ProfiledMode::ProfiledPosition;
@@ -63,13 +65,15 @@ void ProfiledLinearMechanism::Periodic(second_t dt) {
     const meters_per_second_t velocity{inputs.velocity.value() * conversion};
     const bool valid = detail::HasFeedback(inputs) && detail::Finite(measured) && detail::Finite(velocity);
     state = {.measuredPosition = valid ? measured : meter_t{}};
-    if (!valid || wpi::RobotState::IsDisabled()) {
+    const bool ready = valid && !wpi::RobotState::IsDisabled();
+    if (thermal.Update(inputs, ready && command != ProfiledMode::Disabled) || !ready) {
         Stop();
     } else if (command == ProfiledMode::Voltage) {
         motor.SetVoltage(detail::GuardVoltage(voltage, measured, config.minPosition, config.maxPosition));
     } else if (command == ProfiledMode::ProfiledPosition) {
         reference = detail::ProfileReference<Profile>(config.minPosition, config.maxPosition, goal, limits,
-            {measured, velocity}, reference ? &*reference : nullptr, dt);
+            {measured, velocity}, reference ? &*reference : nullptr, dt,
+            useExponential ? &*config.exponentialProfile : nullptr);
         const turn_t target{reference->position.value() / conversion};
         if (!detail::Finite(target) || !detail::Finite(reference->velocity)) {
             Stop();

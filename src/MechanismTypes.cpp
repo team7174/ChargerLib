@@ -44,7 +44,8 @@ void PivotConfig::Validate() const {
     ValidateRoot(telemetryRoot);
     ValidateLimits(minPosition.value(), maxPosition.value());
     ValidateTolerance(positionTolerance.value());
-    constraints.Validate();
+    if (exponentialProfile) exponentialProfile->Validate();
+    else constraints.Validate();
     ValidateTolerance(continuityTolerance.value());
     ValidateTolerance(absoluteTolerance.value());
     if (!std::isfinite(absoluteZeroOffset.value())) {
@@ -56,7 +57,8 @@ void LinearConfig::Validate() const {
     ValidateRoot(telemetryRoot);
     ValidateLimits(minPosition.value(), maxPosition.value());
     ValidateTolerance(positionTolerance.value());
-    constraints.Validate();
+    if (exponentialProfile) exponentialProfile->Validate();
+    else constraints.Validate();
     if (!std::isfinite(metersPerTurn.value()) || metersPerTurn.value() <= 0.0 ||
         !std::isfinite(minPosition.value() / metersPerTurn.value()) ||
         !std::isfinite(maxPosition.value() / metersPerTurn.value())) {

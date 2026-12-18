@@ -53,12 +53,17 @@ wpi::units::volt_t GuardVoltage(wpi::units::volt_t voltage, Position measured, P
     return voltage;
 }
 
-template <typename Profile, typename Position, typename Constraints>
+template <typename Profile, typename Position, typename Constraints, typename Model>
 typename Profile::State ProfileReference(Position low, Position high, Position goal,
         const Constraints& limits, typename Profile::State measured,
-        const typename Profile::State* previous, wpi::units::second_t dt) {
+        const typename Profile::State* previous, wpi::units::second_t dt, const Model* model) {
     auto next = measured;
-    if (previous) {
+    if (previous && model) {
+        using Exponential = typename Model::Profile;
+        const Exponential profile{{model->maxVoltage, model->kV, model->kA}};
+        const auto result = profile.Calculate(dt, {previous->position, previous->velocity}, {goal, {}});
+        next = {result.position, result.velocity};
+    } else if (previous) {
         const auto velocity = previous->velocity;
         // Handle the over-cap recovery segment explicitly so it uses the new
         // acceleration and we can enforce position limits before resuming.

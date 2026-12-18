@@ -17,7 +17,8 @@ TurretMechanism::TurretMechanism(MotorIO& io, TurretConfig options, wpi::log::Da
                                  wpi::nt::NetworkTableInstance nt)
     : motor{io}, config{detail::Validated(std::move(options))},
       motorLog{config.telemetryRoot + "/MotorInputs", log, nt},
-      stateLog{config.telemetryRoot + "/State", log, nt} {}
+      stateLog{config.telemetryRoot + "/State", log, nt},
+      thermal{motor.GetMotorConfig(), config.telemetryRoot, log, nt} {}
 
 void TurretMechanism::Request(TurretState next) {
     if (!detail::Finite(next.goal) || !detail::Finite(next.velocity)) {
@@ -74,11 +75,13 @@ void TurretMechanism::Periodic() {
     motor.UpdateInputs(inputs);
     health.Update(config.telemetryRoot, inputs.connected);
     state = command;
-    if (!detail::HasFeedback(inputs) || wpi::RobotState::IsDisabled() || command.mode == TurretMode::Disabled) {
+    const bool ready = detail::HasFeedback(inputs) && !wpi::RobotState::IsDisabled();
+    const bool requested = command.mode != TurretMode::Disabled;
+    if (thermal.Update(inputs, ready && requested) || !ready || !requested) {
         motor.Disable();
         command = {};
         state = {};
-        if (!detail::HasFeedback(inputs)) state.mode = TurretMode::Fault;
+        if (IsThermalTripped() || !detail::HasFeedback(inputs)) state.mode = TurretMode::Fault;
     } else if (command.mode == TurretMode::Velocity) {
         if (config.minimum && ((inputs.position <= *config.minimum && command.velocity.value() < 0) ||
                                (inputs.position >= *config.maximum && command.velocity.value() > 0))) {

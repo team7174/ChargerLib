@@ -1,4 +1,5 @@
 #pragma once
+#include "chargerlib/mechanisms/ThermalGuard.hpp"
 
 #include <optional>
 
@@ -31,6 +32,8 @@ public:
     void SetVoltage(wpi::units::volt_t voltage);
     /// Discard the request and disable output immediately on interruption.
     void Stop();
+    /// True while the overtemperature warning inhibits output.
+    bool IsThermalTripped() const { return thermal.Tripped(); }
     /// Pass positive elapsed seconds each cycle, including while disabled to discard requests.
     /// Travel limits constrain the reference, not the physical stopping distance.
     void Periodic(wpi::units::second_t dt);
@@ -42,6 +45,7 @@ public:
     const LinearState& GetState() const { return state; }
 
 private:
+    bool useExponential = false;
     using Profile = wpi::math::TrapezoidProfile<wpi::units::meters>;
     MotorIO& motor;
     LinearConfig config;
@@ -55,5 +59,6 @@ private:
     LinearState state;
     StructLogger<MotorInputs> motorLog;
     StructLogger<LinearState> stateLog;
+    detail::ThermalGuard thermal;
 };
 }  // namespace chargerlib

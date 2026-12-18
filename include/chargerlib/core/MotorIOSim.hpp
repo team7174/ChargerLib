@@ -18,6 +18,8 @@ public:
     SimMotorController& operator=(const SimMotorController&) = delete;
     /// Request live position and velocity gains where supported, without persisting to flash.
     void UpdateGains(const PositionGains&, const VelocityGains&) override;
+    /// Return output settings including the optional mechanism thermal limit.
+    MotorConfig GetMotorConfig() const override { return config; }
     /// Copy the simulated output state without advancing the plant.
     void UpdateInputs(MotorInputs& out) const override;
     /// Request a finite open-loop voltage in volts.

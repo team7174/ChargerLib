@@ -1,6 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cmath>
+#include <optional>
+#include <stdexcept>
+#include "wpi/math/trajectory/ExponentialProfile.hpp"
 #include <string>
 
 #include "wpi/units/acceleration.hpp"
@@ -18,6 +22,22 @@ namespace chargerlib {
 enum class RollerMode : std::uint8_t { Disabled = 0, Voltage = 1, Velocity = 2 };
 /// Recorded control mode for pivot and linear profiles.
 enum class ProfiledMode : std::uint8_t { Disabled = 0, Voltage = 1, ProfiledPosition = 2 };
+
+/// Voltage-limited motion model in output turns or meters.
+template<class Distance>
+struct ExponentialProfileConfig {
+    using Profile = wpi::math::ExponentialProfile<Distance, wpi::units::volts>;
+    wpi::units::volt_t maxVoltage{};
+    typename Profile::kV_t kV{};
+    typename Profile::kA_t kA{};
+    /// Reject nonpositive or nonfinite model parameters.
+    void Validate() const {
+        for (double value : {maxVoltage.value(), kV.value(), kA.value()}) {
+            if (!std::isfinite(value) || value <= 0)
+                throw std::invalid_argument{"Invalid exponential profile characteristics"};
+        }
+    }
+};
 
 /// Reference speed and acceleration limits in turns/s and turns/s squared.
 struct ProfileConstraints {
@@ -51,6 +71,7 @@ struct PivotConfig {
     wpi::units::turn_t positionTolerance{}, absoluteZeroOffset{};
     wpi::units::turn_t continuityTolerance{0.025}; // Relative step allowance beyond velocity-based travel.
     wpi::units::turn_t absoluteTolerance{0.005}; // Sensor disagreement beyond one sample of skew.
+    std::optional<ExponentialProfileConfig<wpi::units::turns>> exponentialProfile{};
     /// Check travel bounds, constraints and calibration settings.
     void Validate() const;
 };
@@ -61,6 +82,7 @@ struct LinearConfig {
     wpi::units::meter_t minPosition{}, maxPosition{}, metersPerTurn{};
     LinearProfileConstraints constraints;
     wpi::units::meter_t positionTolerance{};
+    std::optional<ExponentialProfileConfig<wpi::units::meters>> exponentialProfile{};
     /// Check travel bounds, conversion and profile constraints.
     void Validate() const;
 };

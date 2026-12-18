@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <optional>
 #include <vector>
 #include <set>
 #include <stdexcept>
@@ -70,6 +71,8 @@ struct MotorConfig {
     wpi::units::ampere_t statorCurrentLimit{80};
     PositionGains position;
     VelocityGains velocity;
+    std::optional<wpi::units::celsius_t> thermalCutoff = std::nullopt;
+    wpi::units::celsius_t thermalResumeMargin{5.0};
 
     /// Validate both gain sets before replacing them; return false if unchanged.
     bool ReplaceGains(const PositionGains& p, const VelocityGains& v) {
@@ -94,6 +97,8 @@ struct MotorConfig {
             const auto valid = [](auto gain) { return std::isfinite(gain.value()) && gain.value() >= 0.0; };
             return valid(g.kP) && valid(g.kI) && valid(g.kD) && valid(g.kS) && valid(g.kV) && valid(g.kA);
         };
+        if ((thermalCutoff && !positive(thermalCutoff->value())) || !positive(thermalResumeMargin.value()))
+            throw std::invalid_argument{"Invalid thermal cutoff or resume margin"};
         if (!positive(gearRatio) || !positive(supplyCurrentLimit.value()) || !positive(statorCurrentLimit.value()) ||
             !validGains(position) || !validGains(velocity)) {
             throw std::invalid_argument{"Invalid motor gearing, current limits or gains"};
@@ -104,6 +109,8 @@ struct MotorConfig {
 /// Controls one motor group in output units. Reject nonfinite requests and stop on interruption.
 class MotorIO {
 public:
+    /// Supply the validated motor settings at mechanism construction; legacy IO opts out.
+    virtual MotorConfig GetMotorConfig() const { return {}; }
     /// Request live position and velocity gains where supported, without persisting to flash.
     virtual void UpdateGains(const PositionGains&, const VelocityGains&) {}
     /// Allow destruction through the IO interface.

@@ -16,7 +16,8 @@ RollerMechanism::RollerMechanism(MotorIO& motor, RollerConfig config, wpi::log::
         wpi::nt::NetworkTableInstance instance, DigitalSensorIO* digital, DistanceSensorIO* distance)
     : motor{motor}, config{detail::Validated(std::move(config))}, digital{digital}, distance{distance},
       motorLog{this->config.telemetryRoot + "/MotorInputs", log, instance},
-      stateLog{this->config.telemetryRoot + "/State", log, instance} {}
+      stateLog{this->config.telemetryRoot + "/State", log, instance},
+      thermal{motor.GetMotorConfig(), this->config.telemetryRoot, log, instance} {}
 
 void RollerMechanism::SetVoltage(wpi::units::volt_t voltage) {
     detail::RequireFinite(*this, voltage);
@@ -46,7 +47,8 @@ void RollerMechanism::Periodic() {
     DistanceSensorInputs distanceInputs;
     if (digital) digital->UpdateInputs(digitalInputs);
     if (distance) distance->UpdateInputs(distanceInputs);
-    if (wpi::RobotState::IsDisabled() || !detail::HasFeedback(inputs)) {
+    const bool ready = !wpi::RobotState::IsDisabled() && detail::HasFeedback(inputs);
+    if (thermal.Update(inputs, ready && command.mode != RollerMode::Disabled) || !ready) {
         Stop();
     } else {
         switch (command.mode) {

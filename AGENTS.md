@@ -7,7 +7,7 @@ See `README.md` for wiring examples, device behavior and release checks.
 
 - Keep reusable C++23 code in `chargerlib`. The host robot owns commands,
   hardware selection, bindings and dependency manifests.
-- `include/chargerlib/core/`, `include/chargerlib/mechanisms/` and all of
+- `include/chargerlib/{core,mechanisms,swerve}/` and all of
   `src/` depend only on standard C++ and WPILib. Never include CTRE, REV
   or other vendor headers, even transitively through an adapter.
 - Keep adapters header-only with inline definitions. Under
@@ -26,6 +26,11 @@ See `README.md` for wiring examples, device behavior and release checks.
 
 ## Telemetry and wire compatibility
 
+- Pair `UnitMetadata::Json` with `UnitMetadata::Publish` for numeric diagnostics.
+  Do not rescale existing signals. Keep thermal status separate from wire snapshots.
+- Keep autonomous names in `LoggedAutoChooser` and command factories in the host.
+  Preserve a safe first option and log both options and selection on every change.
+
 - Every new IO and mechanism must expose typed snapshots through `StructLogger`
   and health compatible with `ConnectionAlertMonitor`. Feed the monitor each
   device's stable name and `connected` state every cycle, including recovery.
@@ -42,6 +47,12 @@ See `README.md` for wiring examples, device behavior and release checks.
   Never serialize native padding. Test known bytes as well as round trips.
 
 ## Safety and WPILib 2027
+
+- Motor adapters expose validated settings via `GetMotorConfig()`. Run `ThermalGuard`
+  even while disabled. Never reuse a pre-trip request or recover from stale samples.
+- Share reference seeding, clamping and invalidation across both profile modes.
+  Use output turns or meters for Alpha 8 exponential gains, not rotor units.
+- Use `SwerveModuleVelocity` in robot coordinates; reset jerk history after gaps.
 
 - Reject nonfinite (`NaN` or `Inf`) setpoints and voltages. Disable or stop
   output before reporting an error; never leave the previous request active.

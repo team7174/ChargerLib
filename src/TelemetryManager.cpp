@@ -1,4 +1,5 @@
 #include "chargerlib/core/TelemetryManager.hpp"
+#include "chargerlib/core/UnitMetadata.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -96,20 +97,21 @@ struct TelemetryManager::Diagnostics {
         return {{log, path}, nt.GetBooleanTopic(path).Publish()};
     }
     Flag active = Boolean("LoopAlertActive"), imuConnected = Boolean("IMU/Connected");
-    Number Numeric(std::string_view key) {
+    Number Numeric(std::string_view key, std::string_view unit) {
         const auto path = std::format("/ChargerLib/System/{}", key);
-        return {{log, path}, nt.GetDoubleTopic(path).Publish()};
+        return {{log, path, UnitMetadata::Json(unit)}, UnitMetadata::Publish(nt.GetDoubleTopic(path), unit)};
     }
     Count Counter(std::string_view key) {
         const auto path = std::format("/ChargerLib/System/{}", key);
-        return {{log, path}, nt.GetIntegerTopic(path).Publish()};
+        return {{log, path, UnitMetadata::Json("count")}, UnitMetadata::Publish(nt.GetIntegerTopic(path), "count")};
     }
-    Number yaw = Numeric("IMU/YawTurns"), pitch = Numeric("IMU/PitchTurns"),
-           roll = Numeric("IMU/RollTurns"), yawRate = Numeric("IMU/YawRateTurnsPerSecond");
-    Number loop = Numeric("LoopTimeSeconds"), utilization = Numeric("CAN/Utilization"),
-           cpu = Numeric("CPUPercent"), ram = Numeric("RAMPercent"), temperature = Numeric("TemperatureCelsius"),
-           disk = Numeric("DiskFreePercent"), thresholdSeconds = Numeric("LoopThresholdSeconds"),
-           excess = Numeric("LoopOverrunSeconds"), fps = Numeric("CAN/FramesPerSecond");
+    Number yaw = Numeric("IMU/YawTurns", "turns"), pitch = Numeric("IMU/PitchTurns", "turns"),
+           roll = Numeric("IMU/RollTurns", "turns"), yawRate = Numeric("IMU/YawRateTurnsPerSecond", "turns/s");
+    Number loop = Numeric("LoopTimeSeconds", "seconds"), utilization = Numeric("CAN/Utilization", "ratio"),
+           cpu = Numeric("CPUPercent", "percent"), ram = Numeric("RAMPercent", "percent"),
+           temperature = Numeric("TemperatureCelsius", "celsius"), disk = Numeric("DiskFreePercent", "percent"),
+           thresholdSeconds = Numeric("LoopThresholdSeconds", "seconds"),
+           excess = Numeric("LoopOverrunSeconds", "seconds"), fps = Numeric("CAN/FramesPerSecond", "Hz");
     Count overruns = Counter("LoopOverruns"), clients = Counter("NTClientCount"),
           off = Counter("CAN/BusOff"), full = Counter("CAN/TxFull"),
           rx = Counter("CAN/RxErrors"), tx = Counter("CAN/TxErrors");
@@ -239,11 +241,11 @@ void TelemetryManager::Start(std::optional<wpi::CANPort> port, wpi::log::DataLog
     constexpr auto timePath = "/ChargerLib/Match/TimeSeconds";
     constexpr auto voltsPath = "/ChargerLib/Power/BatteryVolts";
     constexpr auto disabledPath = "/ChargerLib/Robot/Disabled";
-    matchTime = wpi::log::DoubleLogEntry{log, timePath};
-    batteryVolts = wpi::log::DoubleLogEntry{log, voltsPath};
+    matchTime = wpi::log::DoubleLogEntry{log, timePath, UnitMetadata::Json("seconds")};
+    batteryVolts = wpi::log::DoubleLogEntry{log, voltsPath, UnitMetadata::Json("volts")};
     disabled = wpi::log::BooleanLogEntry{log, disabledPath};
-    timePublisher = instance.GetDoubleTopic(timePath).Publish();
-    voltagePublisher = instance.GetDoubleTopic(voltsPath).Publish();
+    timePublisher = UnitMetadata::Publish(instance.GetDoubleTopic(timePath), "seconds");
+    voltagePublisher = UnitMetadata::Publish(instance.GetDoubleTopic(voltsPath), "volts");
     disabledPublisher = instance.GetBooleanTopic(disabledPath).Publish();
     constexpr std::array names{"Commit", "Ref", "Dirty", "Timestamp", "Configuration", "Target"};
     const std::array values{build.commit, build.ref, build.dirty, build.timestamp, build.configuration, build.target};
@@ -275,8 +277,8 @@ void TelemetryManager::Start(std::optional<wpi::CANPort> port, wpi::log::DataLog
             return;
         }
         constexpr auto path = "/ChargerLib/Power/ChannelAmps";
-        channelAmps = wpi::log::DoubleArrayLogEntry{log, path};
-        currentPublisher = instance.GetDoubleArrayTopic(path).Publish();
+        channelAmps = wpi::log::DoubleArrayLogEntry{log, path, UnitMetadata::Json("amps")};
+        currentPublisher = UnitMetadata::Publish(instance.GetDoubleArrayTopic(path), "amps");
     } catch (const std::exception& error) {
         power.reset();
         wpi::DataLogManager::Log(std::format("ChargerLib: power logging unavailable: {}", error.what()));

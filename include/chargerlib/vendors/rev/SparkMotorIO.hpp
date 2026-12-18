@@ -253,6 +253,8 @@ public:
     /// Keep a single owner; moving is disabled.
     SparkMotorIO& operator=(SparkMotorIO&&) = delete;
 
+    /// Return output settings including the optional mechanism thermal limit.
+    MotorConfig GetMotorConfig() const override { return settingsCache; }
     /// Read leader feedback and estimated group supply amps; check connected before use.
     void UpdateInputs(MotorInputs& out) const override {
         if (!configured) {

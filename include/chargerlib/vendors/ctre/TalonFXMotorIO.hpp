@@ -93,6 +93,8 @@ public:
         return result;
     }
 
+    /// Return output settings including the optional mechanism thermal limit.
+    MotorConfig GetMotorConfig() const override { return settings; }
     /// Read leader feedback and group supply amps; stale members invalidate the group.
     void UpdateInputs(MotorInputs& out) const override {
         using ::ctre::phoenix6::BaseStatusSignal;

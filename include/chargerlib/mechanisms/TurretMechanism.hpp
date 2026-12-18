@@ -1,4 +1,5 @@
 #pragma once
+#include "chargerlib/mechanisms/ThermalGuard.hpp"
 #include <optional>
 #include "chargerlib/core/ConnectionAlertMonitor.hpp"
 #include "chargerlib/core/MotorIO.hpp"
@@ -73,6 +74,8 @@ public:
     void SetVelocity(wpi::units::turns_per_second_t velocity);
     /// Discard the request and disable output immediately on interruption.
     void Stop();
+    /// True while the overtemperature warning inhibits output.
+    bool IsThermalTripped() const { return thermal.Tripped(); }
     /// Check feedback and travel each loop, even while disabled. Reissue after feedback loss.
     void Periodic();
     /// Borrow the latest motor sample in the raw output frame; check connected first.
@@ -88,6 +91,7 @@ private:
     TurretState command, state;
     StructLogger<MotorInputs> motorLog;
     StructLogger<TurretState> stateLog;
+    detail::ThermalGuard thermal;
     ConnectionAlertMonitor health;
 };
 }  // namespace chargerlib

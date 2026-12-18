@@ -1,18 +1,30 @@
 #include <array>
 #include <limits>
+#include <map>
 #include <memory>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include "chargerlib/core/ArmMotorIOSim.hpp"
 #include "chargerlib/core/EasyCRT.hpp"
 #include "chargerlib/core/ElevatorMotorIOSim.hpp"
+#include "chargerlib/core/LoggedAutoChooser.hpp"
+#include "chargerlib/core/UnitMetadata.hpp"
+#include "chargerlib/mechanisms/ProfiledLinearMechanism.hpp"
+#include "chargerlib/mechanisms/ProfiledPivotMechanism.hpp"
+#include "chargerlib/mechanisms/RollerMechanism.hpp"
+#include "chargerlib/swerve/SwerveDiagnostics.hpp"
 #include "chargerlib/core/Robot3DPoseLogger.hpp"
 #include "chargerlib/core/TelemetryManager.hpp"
 #include "chargerlib/mechanisms/MechanismPresets.hpp"
 #include "chargerlib/mechanisms/TurretMechanism.hpp"
+#include "wpi/datalog/DataLogReader.hpp"
 #include "wpi/datalog/DataLogWriter.hpp"
+#include "wpi/util/MemoryBuffer.hpp"
 #include "wpi/simulation/DriverStationSim.hpp"
 #include "wpi/simulation/SimHooks.hpp"
+#include "wpi/tunables/MockTunableBackend.hpp"
+#include "wpi/tunables/TunableRegistry.hpp"
+#include "wpi/tunables/Tunables.hpp"
 #include "wpi/util/raw_ostream.hpp"
 
 using namespace chargerlib;
@@ -34,6 +46,8 @@ struct Enabled {
     ~Enabled() { DS::SetDsAttached(attached); Set(enabled); }
 };
 struct Motor : MotorIO {
+    MotorConfig settings;
+    MotorConfig GetMotorConfig() const override { return settings; }
     MotorInputs sample{.connected = true};
     std::optional<turn_t> position;
     std::optional<turns_per_second_t> velocity;
@@ -45,6 +59,203 @@ struct Motor : MotorIO {
 };
 const turn_t invalid{std::numeric_limits<double>::quiet_NaN()};
 }  // namespace
+
+TEST_CASE("Unit metadata reaches direct log and live diagnostics") {
+    Logs logs;
+    TelemetryManager manager;
+    manager.Start(std::nullopt, logs.writer, logs.nt);
+    SwerveDiagnosticsLogger diagnostics{logs.writer, logs.nt};
+    diagnostics.Log(SkidResult{2, true});
+    diagnostics.Log(CollisionResult{});
+    logs.writer.Flush();
+    const std::span raw{reinterpret_cast<const uint8_t*>(logs.bytes.data()), logs.bytes.size()};
+    wpi::log::DataLogReader reader{wpi::util::MemoryBuffer::GetMemBufferCopy(raw)};
+    std::map<std::string_view, std::string_view> metadata;
+    for (const auto& record : reader) {
+        wpi::log::StartRecordData start;
+        if (record.GetStartData(&start)) metadata[start.name] = start.metadata;
+    }
+    auto check = [&](std::string_view path, std::string_view unit) {
+        const std::string json = "{\"unit\":\"" + std::string{unit} + "\"}";
+        CHECK(UnitMetadata::Json(unit) == json);
+        CHECK((logs.nt.GetDoubleTopic(path).GetProperty("unit") == wpi::util::json{unit}));
+        CHECK(metadata.at(path) == json);
+    };
+    check("/ChargerLib/System/LoopTimeSeconds", "seconds");
+    check("/ChargerLib/System/IMU/YawRateTurnsPerSecond", "turns/s");
+    check("/ChargerLib/Power/BatteryVolts", "volts");
+    check("/ChargerLib/Swerve/Jerk", "m/s^3");
+    check("/ChargerLib/Swerve/Ax", "m/s^2");
+    check("/ChargerLib/Swerve/SkidRatio", "ratio");
+}
+
+TEST_CASE("Auto chooser logs the effective name and ordered choices only on changes") {
+    Logs logs;
+    const std::vector<std::string> names{"No motion", "Leave"};
+    auto selected = logs.nt.GetStringTopic("/ChargerLib/Auto/Selected").Subscribe("");
+    auto options = logs.nt.GetStringArrayTopic("/ChargerLib/Auto/Options").Subscribe({});
+    LoggedAutoChooser chooser{names, logs.writer, logs.nt};
+    CHECK(selected.Get() == names.front());
+    CHECK(options.Get() == names);
+    logs.writer.Flush();
+    const auto initial = logs.bytes.size();
+    chooser.SetDefault("Leave");
+    CHECK(selected.Get() == names.back());
+    logs.writer.Flush();
+    CHECK(logs.bytes.find("Leave", initial) != std::string::npos);
+    CHECK(logs.bytes.find("No motion", initial) != std::string::npos);
+    const auto changed = logs.bytes.size();
+    chooser.SetDefault("Leave");
+    logs.writer.Flush();
+    CHECK(logs.bytes.size() == changed);
+    CHECK_THROWS(chooser.SetDefault("Unknown"));
+
+    using namespace wpi::tunables;
+    auto backend = std::make_shared<MockTunableBackend>();
+    const auto prefix = GetTable().GetPath() + "TestAuto/";
+    TunableRegistry::RegisterBackend(prefix, backend);
+    Publish("TestAuto", chooser.Tunable());
+    TunableRegistry::Update();
+    backend->SetString(prefix + "selected", "No motion");
+    TunableRegistry::Update();
+    CHECK(chooser.GetSelected() == names.front());
+    CHECK(selected.Get() == names.front());
+    logs.writer.Flush();
+    CHECK(logs.bytes.find("No motion", changed) != std::string::npos);
+    CHECK(logs.bytes.find("Leave", changed) != std::string::npos);
+}
+
+TEST_CASE("Skid detection removes rotation and rejects low speeds") {
+    using wpi::math::Translation2d;
+    SwerveSkidDetector detector{{Translation2d{0_m, 0.5_m}, Translation2d{0_m, -0.5_m},
+                                 Translation2d{0_m, 0.25_m}, Translation2d{0_m, -0.25_m}}};
+    std::array<wpi::math::SwerveModuleVelocity, 4> wheels{};
+    wheels[0].velocity = meters_per_second_t{0.05};
+    CHECK(detector.Update(wheels, {}).skidRatio == 1);
+    wheels[0].velocity = 1_mps;
+    wheels[1].velocity = 3_mps;
+    wheels[2].velocity = 1.5_mps;
+    wheels[3].velocity = 2.5_mps;
+    const radians_per_second_t omega{2};
+    CHECK_FALSE(detector.Update(wheels, omega).isSkidding);
+    wheels[1].velocity = 5_mps;
+    CHECK(detector.Update(wheels, omega).skidRatio == 2);
+    CHECK(detector.Update(wheels, omega).isSkidding);
+}
+
+TEST_CASE("Jerk uses both axes, holds briefly and resets after invalid samples") {
+    CollisionDetector detector{HorizontalJerk{40}, 100_ms};
+    using Accel = meters_per_second_squared_t;
+    CHECK_FALSE(detector.Update({}, {}, 100_ms).collisionDetected);
+    const auto impact = detector.Update(Accel{3}, Accel{4}, 100_ms);
+    CHECK(impact.jerk.value() == Catch::Approx(50));
+    CHECK(impact.collisionDetected);
+    CHECK(detector.Update(Accel{3}, Accel{4}, 50_ms).collisionDetected);
+    CHECK_FALSE(detector.Update(Accel{3}, Accel{4}, 50_ms).collisionDetected);
+    for (double dt : {0., -1., invalid.value()}) {
+        CHECK_FALSE(detector.Update({}, {}, second_t{dt}).collisionDetected);
+        CHECK(detector.Update(Accel{10}, {}, 20_ms).jerk.value() == 0);
+    }
+}
+
+TEST_CASE("Motor protection drops requests across trips, disconnects and disable") {
+    Enabled ds;
+    Logs logs;
+    Motor motor;
+    motor.settings.thermalCutoff = celsius_t{0};
+    CHECK_THROWS(motor.settings.Validate());
+    motor.settings.thermalCutoff = celsius_t{80};
+    motor.settings.thermalResumeMargin = celsius_t{invalid.value()};
+    CHECK_THROWS(motor.settings.Validate());
+    motor.settings.thermalResumeMargin = celsius_t{5};
+    auto exercise = [&](auto& mechanism, auto request, auto tick) {
+        request();
+        tick();
+        REQUIRE((motor.velocity || motor.position));
+        motor.sample.temperature = celsius_t{80};
+        tick();
+        CHECK(mechanism.IsThermalTripped());
+        CHECK_FALSE((motor.velocity || motor.position));
+        motor.sample.temperature = celsius_t{75};
+        request();
+        tick();
+        CHECK(mechanism.IsThermalTripped());
+        motor.sample.temperature = celsius_t{74};
+        tick();
+        CHECK(mechanism.IsThermalTripped());
+        motor.sample.connected = false;
+        request();
+        tick();
+        motor.sample.connected = true;
+        Enabled::Set(false);
+        request();
+        tick();
+        Enabled::Set(true);
+        tick();
+        CHECK(mechanism.IsThermalTripped());
+        CHECK_FALSE((motor.velocity || motor.position));
+        request();
+        tick();
+        CHECK_FALSE(mechanism.IsThermalTripped());
+        CHECK((motor.velocity || motor.position));
+    };
+    SECTION("roller") {
+        RollerMechanism roller{motor, {"/RollerThermal"}, logs.writer, logs.nt};
+        exercise(roller, [&] { roller.SetVelocity(1_tps); }, [&] { roller.Periodic(); });
+    }
+    SECTION("turret") {
+        TurretMechanism turret{motor, {"/TurretThermal"}, logs.writer, logs.nt};
+        exercise(turret, [&] { turret.SetVelocity(1_tps); }, [&] { turret.Periodic(); });
+    }
+    SECTION("pivot") {
+        PivotConfig config{"/PivotThermal", 0_tr, 1_tr, {1_tps, turns_per_second_squared_t{1}}};
+        ProfiledPivotMechanism pivot{motor, config, logs.writer, logs.nt};
+        exercise(pivot, [&] { pivot.SetGoal(1_tr); }, [&] { pivot.Periodic(20_ms); });
+    }
+    SECTION("linear") {
+        LinearConfig config{"/LinearThermal", 0_m, 1_m, 1_m, {1_mps, meters_per_second_squared_t{1}}};
+        ProfiledLinearMechanism lift{motor, config, logs.writer, logs.nt};
+        exercise(lift, [&] { lift.SetGoal(1_m); }, [&] { lift.Periodic(20_ms); });
+    }
+}
+
+TEST_CASE("Exponential references seed, retarget, clamp and differ from trapezoids") {
+    Enabled ds;
+    Logs logs;
+    Motor motor;
+    auto exercise = [&]<class Mechanism>(auto config, auto unit) {
+        auto& model = config.exponentialProfile.emplace();
+        CHECK_THROWS(config.Validate());
+        model.maxVoltage = 6_V;
+        model.kV = decltype(model.kV){2};
+        model.kA = decltype(model.kA){1};
+        Mechanism axis{motor, config, logs.writer, logs.nt};
+        axis.SetGoal(unit * 2.0);
+        axis.Periodic(20_ms);
+        CHECK(axis.GetState().setpointPosition.value() == 0);
+        axis.Periodic(20_ms);
+        const auto speed = axis.GetState().setpointVelocity.value();
+        CHECK(speed == Catch::Approx(3 * (1 - std::exp(-0.04))));
+        CHECK(axis.GetState().goalPosition == unit);
+        axis.SetGoal(unit * 0.5);
+        axis.Periodic(20_ms);
+        CHECK(axis.GetState().setpointVelocity.value() > speed);
+        for (int i = 0; i < 100; ++i) axis.Periodic(20_ms);
+        CHECK(axis.GetState().setpointPosition == unit * 0.5);
+        axis.Stop();
+        motor.sample.position = 0.2_tr;
+        axis.SetGoal(unit, config.constraints);
+        axis.Periodic(20_ms);
+        CHECK(axis.GetState().setpointPosition.value() == Catch::Approx(0.2));
+        axis.Periodic(20_ms);
+        CHECK(axis.GetState().setpointVelocity.value() == Catch::Approx(0.02));
+    };
+    exercise.operator()<ProfiledPivotMechanism>(PivotConfig{"/ArmExp", 0_tr, 1_tr,
+        {1_tps, turns_per_second_squared_t{1}}}, 1_tr);
+    motor.sample.position = {};
+    exercise.operator()<ProfiledLinearMechanism>(LinearConfig{"/LiftExp", 0_m, 1_m, 1_m,
+        {1_mps, meters_per_second_squared_t{1}}}, 1_m);
+}
 
 TEST_CASE("EasyCRT reconstructs fractional travel across pinion wraps and clamps after reduction") {
     EasyCRT crt{60, 12, 20, 2};

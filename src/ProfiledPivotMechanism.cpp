@@ -18,7 +18,8 @@ ProfiledPivotMechanism::ProfiledPivotMechanism(MotorIO& motor, PivotConfig confi
         wpi::nt::NetworkTableInstance instance, AbsoluteEncoderIO* encoder, wpi::MechanismLigament2d* ligament)
     : motor{motor}, config{detail::Validated(std::move(config))}, encoder{encoder}, ligament{ligament},
       limits{this->config.constraints}, motorLog{this->config.telemetryRoot + "/MotorInputs", log, instance},
-      stateLog{this->config.telemetryRoot + "/State", log, instance} {
+      stateLog{this->config.telemetryRoot + "/State", log, instance},
+      thermal{motor.GetMotorConfig(), this->config.telemetryRoot, log, instance} {
     if (encoder) {
         encoderLog.emplace(this->config.telemetryRoot + "/AbsoluteEncoderInputs", log, instance);
         calibrationLog.emplace(this->config.telemetryRoot + "/Calibrated", log, instance);
@@ -44,7 +45,8 @@ std::optional<turn_t> ProfiledPivotMechanism::ResolveAbsolute() const {
 void ProfiledPivotMechanism::SetGoal(turn_t target, std::optional<ProfileConstraints> constraints) {
     detail::RequireFinite(*this, target);
     const auto selected = constraints.value_or(config.constraints);
-    detail::ValidateConstraints(*this, selected);
+    if (constraints || !config.exponentialProfile) detail::ValidateConstraints(*this, selected);
+    useExponential = config.exponentialProfile.has_value() && !constraints;
     if (!IsCalibrated()) return;
     limits = selected;
     goal = std::clamp(target, config.minPosition, config.maxPosition);
@@ -111,13 +113,15 @@ void ProfiledPivotMechanism::Periodic(second_t dt) {
     }
     const bool valid = IsCalibrated() && detail::HasFeedback(inputs) && detail::Finite(measured);
     state = {.measuredPosition = valid ? measured : turn_t{}};
-    if (!valid || wpi::RobotState::IsDisabled()) {
+    const bool ready = valid && !wpi::RobotState::IsDisabled();
+    if (thermal.Update(inputs, ready && command != ProfiledMode::Disabled) || !ready) {
         Stop();
     } else if (command == ProfiledMode::Voltage) {
         motor.SetVoltage(detail::GuardVoltage(voltage, measured, config.minPosition, config.maxPosition));
     } else if (command == ProfiledMode::ProfiledPosition) {
         reference = detail::ProfileReference<Profile>(config.minPosition, config.maxPosition, goal, limits,
-            {measured, inputs.velocity}, reference ? &*reference : nullptr, dt);
+            {measured, inputs.velocity}, reference ? &*reference : nullptr, dt,
+            useExponential ? &*config.exponentialProfile : nullptr);
         const auto target = reference->position - *offset;
         if (!detail::Finite(target) || !detail::Finite(reference->velocity)) {
             Stop();
